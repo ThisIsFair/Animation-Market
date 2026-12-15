@@ -336,20 +336,68 @@ local okVersion, activeClient = pcall(function() return getrbxversion() end)
 if not okVersion or type(activeClient)~="string" then activeClient = nil end
 local offsets=PINNED_OFFSETS[activeClient or ""]
 local offsetSource=offsets and "pinned" or nil
+local offsetFailure=nil
 if not offsets and type(activeClient)=="string" and activeClient:match("^version%-%x+$") and type(httpget)=="function" then
-    -- RBXOffsets serves the exact build, not necessarily the latest live build.
-    -- The default response prefers composed/verified offsets when available.
-    local url="https://www.rbxoffsets.com/api/v1/windows/offsets/"..activeClient.."/json"
-    local fetched,body=pcall(httpget,url)
-    if fetched and type(body)=="string" and #body>=100 and #body<=2*1024*1024 then
+    -- Request only the running client's build. Never substitute offsets from latest.
+    local base="https://www.rbxoffsets.com/api/v1/windows/offsets/"..activeClient
+    local function fetchJson(url)
+        local ok,body=pcall(httpget,url)
+        if not ok or type(body)~="string" or #body==0 then
+            return nil,"empty or failed HTTP response"
+        end
+        if #body>4*1024*1024 then return nil,"response exceeds 4 MiB" end
         local parsed,data=pcall(function() return HttpService:JSONDecode(body) end)
-        if parsed and type(data)=="table" and data["Roblox Version"]==activeClient and type(data.Offsets)=="table" then
-            local misc=data.Offsets.Misc
-            local humanoid=data.Offsets.Humanoid
-            local anim=type(misc)=="table" and misc.AnimationId or nil
-            local stand=type(humanoid)=="table" and humanoid.PlatformStand or nil
-            if type(anim)=="number" and anim%8==0 and anim>=0x80 and anim<=0x400
-                and type(stand)=="number" and stand%1==0 and stand>=0x100 and stand<=0x800 then
+        if not parsed or type(data)~="table" then
+            return nil,"invalid JSON response ("..tostring(#body).." bytes)"
+        end
+        if type(data.error)=="string" then return nil,data.error end
+        return data
+    end
+    local function numericOffset(value)
+        if type(value)=="table" then
+            value=value.offset or value.Offset or value.value or value.Value
+        end
+        if type(value)=="string" then
+            local hex=value:match("^%s*0[xX](%x+)%s*$")
+            value=hex and tonumber(hex,16) or tonumber(value)
+        end
+        if type(value)=="number" and value%1==0 then return value end
+        return nil
+    end
+    local function member(group,name,alternate)
+        if type(group)~="table" then return nil end
+        return numericOffset(group[name]) or (alternate and numericOffset(group[alternate])) or nil
+    end
+    local data,reason=fetchJson(base.."/json")
+    if not data then
+        offsetFailure=reason
+    elseif type(data.Offsets)~="table" then
+        offsetFailure="JSON response has no Offsets object"
+    else
+        -- Verified dumps may omit the embedded build identity; in that case
+        -- confirm it against the metadata route for the same requested build.
+        local version=data["Roblox Version"] or data.version
+        if version==nil then
+            local meta,metaError=fetchJson(base)
+            version=meta and meta.version or nil
+            if not version then offsetFailure=metaError or "missing build identity" end
+        end
+        if version~=activeClient then
+            offsetFailure=offsetFailure or ("build mismatch: "..tostring(version))
+        else
+            local groups=data.Offsets
+            local anim=member(groups.Animation,"AnimationId","AnimationID")
+            if not anim or anim==0 then anim=member(groups.Misc,"AnimationId","AnimationID") end
+            local stand=member(groups.Humanoid,"PlatformStand")
+            if not anim then
+                offsetFailure="AnimationId missing from Animation and Misc"
+            elseif not stand then
+                offsetFailure="Humanoid.PlatformStand missing"
+            elseif anim%8~=0 or anim<0x80 or anim>0x400 then
+                offsetFailure="AnimationId offset failed range/alignment checks: "..tostring(anim)
+            elseif stand<0x100 or stand>0x800 then
+                offsetFailure="PlatformStand offset failed range checks: "..tostring(stand)
+            else
                 offsets={PlatformStand=stand,AnimationId=anim}
                 offsetSource="rbxoffsets"
             end
@@ -368,6 +416,7 @@ if offsets then
 else
     warn("[Spoofer] No validated offsets for Roblox build "..tostring(activeClient)..
         "; memory writes disabled until offsets are verified for this build")
+    if offsetFailure then warn("[Spoofer] RBXOffsets: "..offsetFailure) end
     if activeClient and not activeClient:match("^version%-%x+$") then
         warn("[Spoofer] Matcha did not return an exact build hash; a dotted version cannot safely identify an offsets dump")
     end
@@ -1766,6 +1815,7 @@ _G.MatchaAnimationChangerPlayback = {
             "Executor="..tostring((function() local ok,n,v=pcall(identifyexecutor);return ok and (tostring(n).." "..tostring(v)) or "unavailable" end)()),
             "Pinned offsets="..tostring(offsetSource=="pinned"),
             "Offset source="..tostring(offsetSource or "unavailable"),
+            "Offset resolution error="..tostring(offsetFailure or "none"),
             "AnimId offset="..tostring(ANIMATION_ID_OFFSET),
             "PlatformStand offset="..tostring(PLATFORMSTAND_OFFSET),
             "Reference engine available="..tostring(can),
