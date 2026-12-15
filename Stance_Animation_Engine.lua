@@ -417,6 +417,7 @@ else
     warn("[Spoofer] No validated offsets for Roblox build "..tostring(activeClient)..
         "; memory writes disabled until offsets are verified for this build")
     if offsetFailure then warn("[Spoofer] RBXOffsets: "..offsetFailure) end
+    print("[Spoofer] Native AnimationId property will be checked; no unverified memory writes")
     if activeClient and not activeClient:match("^version%-%x+$") then
         warn("[Spoofer] Matcha did not return an exact build hash; a dotted version cannot safely identify an offsets dump")
     end
@@ -1156,8 +1157,43 @@ local function tryReferenceMemoryWrite(anim,id)
     end
     return true,"memory"
 end
+-- AnimationId remains a public ContentId property after Roblox moved its
+-- underlying storage to AnimationContent. Never guess the new memory layout.
+local NativeReference = {}
+function NativeReference.read(anim)
+    local ok,uri=pcall(function() return anim.AnimationId end)
+    if ok and animationIdFromText(uri) then return uri end
+    return nil
+end
+function NativeReference.write(anim,uri)
+    local expected=animationIdFromText(uri)
+    if not expected then return false end
+    local ok=pcall(function() anim.AnimationId=uri end)
+    return ok and probeNativeId(anim)==expected
+end
+function NativeReference.capability()
+    local ok,reason=pcall(function()
+        local player=game:GetService("Players").LocalPlayer
+        local c=player and player.Character
+        if characterRig(c)~="R15" then return "R15 character not ready" end
+        local animate=c:FindFirstChild("Animate")
+        if not animate then return "Character Animate missing" end
+        for _,name in ipairs({"run","walk","idle"}) do
+            local folder=animate:FindFirstChild(name)
+            if folder then
+                for _,anim in ipairs(findAnimationChildren(folder)) do
+                    if NativeReference.read(anim) then return nil end
+                end
+            end
+        end
+        return "Matcha cannot read the native AnimationId property; no verified memory offset for "..tostring(activeClient)
+    end)
+    if not ok then return false,"Native property probe failed: "..tostring(reason) end
+    if reason then return false,reason end
+    return true,"Native AnimationId readable; assignment requires readback verification (visual playback unverified)"
+end
 local function capability()
-    if not offsets then return false,"No validated offsets for Roblox client "..tostring(activeClient).."; writes disabled" end
+    if not offsets then return NativeReference.capability() end
     if type(memory_read)~="function" or type(memory_write)~="function" then
         return false,"Matcha unsafe-memory APIs are not enabled" end
     local ok,reason=pcall(function()
@@ -1228,6 +1264,89 @@ local emoteQuietWriteMode = false
 -- Temporary one-shot quick-pulse profile for StanceEmotesTEST only.
 -- Regular pack/mix writes retain the original 0.16+0.08 second timing.
 local emoteQuickPulseTiming = nil
+-- Offset-free backend: use the public property only, no memory writes or
+-- PlatformStand refresh. Keep originals for restore and roll back failed edits.
+function NativeReference.apply(selection,restoring)
+    local player=game:GetService("Players").LocalPlayer
+    local character=player and player.Character
+    local animate=character and character:FindFirstChild("Animate")
+    if not animate or characterRig(character)~="R15" then return false,"R15 Animate not ready" end
+    local charAddress=character.Address
+    if type(charAddress)~="number" or charAddress<=0 then return false,"Character identity unavailable" end
+    if charAddress~=appliedCharacterAddress then
+        appliedCharacterAddress=charAddress
+        stanceOriginals={}
+        activeWriteStamp={};retryAfter={};retryCounts={}
+    end
+    local plan,originals,seen={},{},{}
+    local targets=0
+    for key,record in pairs(stanceOriginals) do
+        if record.character==charAddress then
+            originals[key]=record
+            if selection[record.state]==nil then
+                local current=NativeReference.read(record.anim)
+                if not current then return false,"Cannot read original "..tostring(record.state).." animation" end
+                plan[#plan+1]={anim=record.anim,old=current,target=record.uri,key=key,remove=true}
+            end
+        end
+    end
+    for state,ids in pairs(selection) do
+        local folder=animate:FindFirstChild(state)
+        if folder and type(ids)=="table" then
+            local anims=findAnimationChildren(folder)
+            for i,id in ipairs(ids) do
+                local anim=anims[i]
+                if anim then
+                    local clean=MarketCore.id(id)
+                    local current=NativeReference.read(anim)
+                    local address=anim.Address
+                    if not clean or not current or type(address)~="number" or address<=0 then
+                        return false,"Native AnimationId unavailable for "..tostring(state)
+                    end
+                    local key=tostring(address)
+                    if seen[key] then return false,"Duplicate animation instance in selection" end
+                    seen[key]=true
+                    targets=targets+1
+                    if not originals[key] then
+                        originals[key]={anim=anim,uri=current,character=charAddress,state=state}
+                    end
+                    plan[#plan+1]={anim=anim,old=current,target="rbxassetid://"..clean,key=key}
+                end
+            end
+        end
+    end
+    if targets==0 and not restoring then return false,"No readable AnimationId instances for selected animations" end
+    local attempted={}
+    local changed=0
+    for _,item in ipairs(plan) do
+        if animationIdFromText(item.old)~=animationIdFromText(item.target) then
+            attempted[#attempted+1]=item
+            if not NativeReference.write(item.anim,item.target) then
+                local failedRollback=0
+                for i=#attempted,1,-1 do
+                    local undo=attempted[i]
+                    local current=NativeReference.read(undo.anim)
+                    if animationIdFromText(current)~=animationIdFromText(undo.old) and
+                        not NativeReference.write(undo.anim,undo.old) then
+                        failedRollback=failedRollback+1
+                    end
+                end
+                playbackStats.failed=playbackStats.failed+1
+                local message="Matcha native AnimationId assignment failed readback"
+                if failedRollback>0 then message=message.."; "..failedRollback.." rollback(s) unverified" end
+                playbackStats.last=message
+                return false,message
+            end
+            changed=changed+1
+        end
+        if item.remove then originals[item.key]=nil end
+    end
+    stanceOriginals=originals
+    playbackStats.wrote=playbackStats.wrote+changed
+    local message=(restoring and "Restored " or "Updated ")..tostring(changed).." native animation references; visual playback unverified"
+    playbackStats.last=message
+    return true,message
+end
 local function applyActiveAnimations(explicit)
     if applyBusy or not next(activeSpoofs) then return end
     -- A quick-pulse emote must never repeat a forced PlatformStand refresh
@@ -1243,6 +1362,15 @@ local function applyActiveAnimations(explicit)
     end
     local can,why=capability()
     if not can then logAnimationIssue("capability",tostring(why));return end
+    if not offsets then
+        applyBusy=true
+        local ok,worked,reason=pcall(NativeReference.apply,activeSpoofs,false)
+        applyBusy=false
+        if not ok or not worked then
+            logAnimationIssue("native_apply",tostring(ok and reason or worked))
+        end
+        return
+    end
     applyBusy=true
 
     local player=game:GetService("Players").LocalPlayer
@@ -1816,6 +1944,7 @@ _G.MatchaAnimationChangerPlayback = {
             "Pinned offsets="..tostring(offsetSource=="pinned"),
             "Offset source="..tostring(offsetSource or "unavailable"),
             "Offset resolution error="..tostring(offsetFailure or "none"),
+            "Playback backend="..(offsets and "legacy memory" or "native property (runtime verification required)"),
             "AnimId offset="..tostring(ANIMATION_ID_OFFSET),
             "PlatformStand offset="..tostring(PLATFORMSTAND_OFFSET),
             "Reference engine available="..tostring(can),
@@ -1901,6 +2030,18 @@ local function stanceCopy(selection)
     return result
 end
 local function stanceRestoreTracked(skipRefresh)
+    if not offsets then
+        if applyBusy then return false,"Animation application in progress" end
+        if skipRefresh then return false,"No-refresh emote restoration requires the legacy memory backend" end
+        local ok,worked,reason=pcall(NativeReference.apply,{},true)
+        if not ok then return false,tostring(worked) end
+        if not worked then return false,reason end
+        activeSpoofs={}
+        emoteQuietWriteMode=false
+        emoteQuickPulseTiming=nil
+        activeWriteStamp={};retryAfter={};retryCounts={}
+        return true,reason
+    end
     local previous = stanceCopy(activeSpoofs)
     local previousQuiet = emoteQuietWriteMode
     local previousQuick = emoteQuickPulseTiming
@@ -1971,6 +2112,21 @@ local function stanceApplyIds(idsByState, quietWrite, quickTiming)
         end
     end
     if count == 0 then return false, "No valid animation state IDs supplied" end
+    if not offsets then
+        if quietWrite or quickTiming then
+            return false,"Experimental emote timing requires the legacy memory backend"
+        end
+        if applyBusy then return false,"Animation application in progress" end
+        applyBusy=true
+        local ok,worked,reason=pcall(NativeReference.apply,staged,false)
+        applyBusy=false
+        if not ok then return false,tostring(worked) end
+        if not worked then return false,reason end
+        activeSpoofs=staged
+        emoteQuietWriteMode=false
+        emoteQuickPulseTiming=nil
+        return true,reason
+    end
     for state in pairs(activeSpoofs) do
         if staged[state] == nil then
             for _, record in pairs(stanceOriginals) do
@@ -2058,10 +2214,15 @@ StanceEngine.Status = function()
                         local anim=anims[i]
                         if anim then
                             total=total+1
-                            local address=memoryStringAddress(anim)
-                            if address then
-                                local valid,current=pcall(read_std_string,address)
-                                if valid and animationIdFromText(current)==MarketCore.id(id) then synced=synced+1 end
+                            if not offsets then
+                                local current=NativeReference.read(anim)
+                                if animationIdFromText(current)==MarketCore.id(id) then synced=synced+1 end
+                            else
+                                local address=memoryStringAddress(anim)
+                                if address then
+                                    local valid,current=pcall(read_std_string,address)
+                                    if valid and animationIdFromText(current)==MarketCore.id(id) then synced=synced+1 end
+                                end
                             end
                         end
                     end
