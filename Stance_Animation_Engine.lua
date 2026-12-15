@@ -327,29 +327,87 @@ local SUB_MENU_MAX_ROWS = 22
 local SUB_MENU_COL_WIDTH = 175     
 local TOGGLE_KEYCODE = 115         
 
-local PINNED_OFFSETS = {
-    ["version-5a21b87bbc2641cf"]={PlatformStand=0x1D2,AnimationId=0xA8},
-}
 local okVersion, activeClient = pcall(function() return getrbxversion() end)
-if not okVersion then activeClient = nil end
-local offsets=PINNED_OFFSETS[activeClient or ""]
-local offsetSource=offsets and "pinned" or nil
-if not offsets and type(activeClient)=="string" and activeClient:match("^version%-%x+$") and type(httpget)=="function" then
-    local fetched,body=pcall(httpget,"https://offsets.imtheo.lol/Offsets.json")
-    if fetched and type(body)=="string" and #body>=100 and #body<=250000 then
+if not okVersion or type(activeClient)~="string" then activeClient = nil end
+local offsets=nil
+local offsetSource=nil
+local offsetFailure=nil
+local bottegaLiveVersion=nil
+if type(activeClient)=="string" and activeClient:match("^version%-%x+$") and type(httpget)=="function" then
+    local base="https://bottega-lol-offsets.vercel.app"
+    local function fetchJson(url)
+        local ok,body=pcall(httpget,url)
+        if not ok or type(body)~="string" or #body==0 then
+            return nil,"empty or failed HTTP response"
+        end
+        if #body>4*1024*1024 then return nil,"response exceeds 4 MiB" end
         local parsed,data=pcall(function() return HttpService:JSONDecode(body) end)
-        if parsed and type(data)=="table" and data["Roblox Version"]==activeClient and type(data.Offsets)=="table" then
-            local misc=data.Offsets.Misc
-            local humanoid=data.Offsets.Humanoid
-            local anim=type(misc)=="table" and misc.AnimationId or nil
-            local stand=type(humanoid)=="table" and humanoid.PlatformStand or nil
-            if type(anim)=="number" and anim%8==0 and anim>=0x80 and anim<=0x400
-                and type(stand)=="number" and stand%1==0 and stand>=0x100 and stand<=0x800 then
-                offsets={PlatformStand=stand,AnimationId=anim}
-                offsetSource="theo"
-            end
+        if not parsed or type(data)~="table" then
+            return nil,"invalid JSON response ("..tostring(#body).." bytes)"
+        end
+        if type(data.error)=="string" then return nil,data.error end
+        return data
+    end
+    local function numericOffset(value)
+        if type(value)=="table" then
+            value=value.offset or value.Offset or value.value or value.Value
+        end
+        if type(value)=="string" then
+            local hex=value:match("^%s*0[xX](%x+)%s*$")
+            value=hex and tonumber(hex,16) or tonumber(value)
+        end
+        if type(value)=="number" and value%1==0 then return value end
+        return nil
+    end
+    local function member(group,name,alternate)
+        if type(group)~="table" then return nil end
+        return numericOffset(group[name]) or (alternate and numericOffset(group[alternate])) or nil
+    end
+    local function resolveDump(data,version)
+        if type(data)~="table" or type(data.Offsets)~="table" then
+            return nil,"JSON response has no Offsets object"
+        end
+        if version~=activeClient then
+            return nil,"build mismatch: "..tostring(version)
+        end
+        local groups=data.Offsets
+        local anim=member(groups.Animation,"AnimationId","AnimationID")
+        if not anim or anim==0 then anim=member(groups.Misc,"AnimationId","AnimationID") end
+        local stand=member(groups.Humanoid,"PlatformStand")
+        if not anim then return nil,"AnimationId missing from Animation and Misc" end
+        if not stand then return nil,"Humanoid.PlatformStand missing" end
+        if anim%8~=0 or anim<0x80 or anim>0x400 then
+            return nil,"AnimationId offset failed range/alignment checks: "..tostring(anim)
+        end
+        if stand<0x100 or stand>0x800 then
+            return nil,"PlatformStand offset failed range checks: "..tostring(stand)
+        end
+        return {PlatformStand=stand,AnimationId=anim}
+    end
+    -- Bottega documents the version response as plain text and the JSON
+    -- endpoint as a stable URL that follows its published LIVE build.
+    local okLive,liveBody=pcall(httpget,base.."/roblox/version")
+    if okLive and type(liveBody)=="string" then
+        bottegaLiveVersion=liveBody:match("^%s*(version%-%x+)%s*$")
+    end
+    if not bottegaLiveVersion then
+        offsetFailure="Bottega LIVE version unavailable or invalid"
+    elseif bottegaLiveVersion~=activeClient then
+        offsetFailure="Bottega LIVE build "..bottegaLiveVersion.." does not match running build "..activeClient
+    else
+        local data,reason=fetchJson(base.."/live/offsets.json")
+        if data then
+            -- Validate embedded build independently, in case LIVE changed
+            -- between the version request and the JSON download.
+            local version=data["Roblox Version"] or data.version
+            offsets,offsetFailure=resolveDump(data,version)
+            if offsets then offsetSource="bottega" end
+        else
+            offsetFailure=reason
         end
     end
+else
+    offsetFailure="Exact running Roblox build or Matcha HTTP unavailable"
 end
 local PLATFORMSTAND_OFFSET=offsets and offsets.PlatformStand or nil
 local ANIMATION_ID_OFFSET=offsets and offsets.AnimationId or nil
@@ -359,10 +417,14 @@ local CONFIG_FOLDER = "SpooferConfig"
 local CONFIG_FILE = CONFIG_FOLDER .. "\\Settings.json"
 if offsets then
     print(string.format("[Spoofer] %s Roblox %s | PlatformStand=0x%X | AnimId=0x%X",
-        offsetSource=="theo" and "Auto-resolved" or "Pinned",tostring(activeClient),PLATFORMSTAND_OFFSET,ANIMATION_ID_OFFSET))
+        "Bottega auto-resolved",tostring(activeClient),PLATFORMSTAND_OFFSET,ANIMATION_ID_OFFSET))
 else
-    warn("[Spoofer] Unsupported Roblox build "..tostring(activeClient)..
+    warn("[Spoofer] No validated offsets for Roblox build "..tostring(activeClient)..
         "; memory writes disabled until offsets are verified for this build")
+    if offsetFailure then warn("[Spoofer] Offset resolution: "..offsetFailure) end
+    if activeClient and not activeClient:match("^version%-%x+$") then
+        warn("[Spoofer] Matcha did not return an exact build hash; a dotted version cannot safely identify an offsets dump")
+    end
 end
 
 local function read_std_string(addr)
@@ -1089,7 +1151,7 @@ local function tryReferenceMemoryWrite(anim,id)
     return true,"memory"
 end
 local function capability()
-    if not offsets then return false,"Roblox client "..tostring(activeClient).." is not pinned; writes disabled" end
+    if not offsets then return false,"No validated Bottega offsets for Roblox client "..tostring(activeClient)..": "..tostring(offsetFailure or "unavailable") end
     if type(memory_read)~="function" or type(memory_write)~="function" then
         return false,"Matcha unsafe-memory APIs are not enabled" end
     local ok,reason=pcall(function()
@@ -1101,7 +1163,7 @@ local function capability()
         if type(hum.Address)~="number" or hum.Address<65536 then return "Humanoid.Address missing" end
         local stand=memory_read("byte",hum.Address+PLATFORMSTAND_OFFSET)
         if stand~=0 and stand~=1 then return "PlatformStand memory is not boolean (0/1)" end
-        if offsetSource=="theo" then
+        if offsetSource=="bottega" then
             local okStand,nativeStand=pcall(function() return hum.PlatformStand end)
             if okStand and type(nativeStand)=="boolean" and stand~=(nativeStand and 1 or 0) then
                 return "Auto-resolved PlatformStand offset conflicts with readable Roblox property"
@@ -1116,7 +1178,7 @@ local function capability()
                 for _,anim in ipairs(anims) do
                     local addr,old=validateAnimationMemory(anim)
                     if addr then
-                        if offsetSource~="theo" then return nil end
+                        if offsetSource~="bottega" then return nil end
                         local memoryId=old:match("^rbxassetid://(%d+)$")
                             or old:match("^http://www%.roblox%.com/asset/%?id=(%d+)$")
                             or old:match("^https://www%.roblox%.com/asset/%?id=(%d+)$")
@@ -1135,7 +1197,7 @@ local function capability()
                 end
             end
         end
-        if offsetSource=="theo" then
+        if offsetSource=="bottega" then
             if valid<2 then
                 return "Auto-resolved offsets require two readable AnimationId instances before writes"
             end
@@ -1146,7 +1208,7 @@ local function capability()
     end)
     if not ok then return false,"Capability read failed: "..tostring(reason) end
     if reason then return false,reason end
-    return true,(offsetSource=="theo" and "Auto-resolved offsets validated by read-only memory checks" or "Version-pinned memory engine available").." (VISUAL playback unverified)"
+    return true,(offsetSource=="bottega" and "Auto-resolved offsets validated by read-only memory checks" or "Version-pinned memory engine available").." (VISUAL playback unverified)"
 end
 local stanceOriginals = {}
 local stanceEngineAlive = true
@@ -1718,7 +1780,9 @@ _G.MatchaAnimationChangerPlayback = {
             "MATCHA ANIMATION CHANGER / REFERENCE ENGINE REPORT",
             "Roblox client="..tostring(activeClient),
             "Executor="..tostring((function() local ok,n,v=pcall(identifyexecutor);return ok and (tostring(n).." "..tostring(v)) or "unavailable" end)()),
-            "Pinned offsets="..tostring(offsets~=nil),
+            "Bottega LIVE build="..tostring(bottegaLiveVersion or "unavailable"),
+            "Offset source="..tostring(offsetSource or "unavailable"),
+            "Offset resolution error="..tostring(offsetFailure or "none"),
             "AnimId offset="..tostring(ANIMATION_ID_OFFSET),
             "PlatformStand offset="..tostring(PLATFORMSTAND_OFFSET),
             "Reference engine available="..tostring(can),
@@ -1729,7 +1793,7 @@ _G.MatchaAnimationChangerPlayback = {
             "Last operation="..playbackStats.last,
             "Recent per-state results="..table.concat(playbackStats.recentResults," | "),
             "Playback visually verified=false",
-            "Caution=Version-pinned raw client memory; may crash or fail to reload animation tracks"
+            "Caution=Build-validated raw client memory; may crash or fail to reload animation tracks"
         }
         local report=table.concat(lines,"\n")
         return report
