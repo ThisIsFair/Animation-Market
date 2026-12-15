@@ -368,39 +368,57 @@ if not offsets and type(activeClient)=="string" and activeClient:match("^version
         if type(group)~="table" then return nil end
         return numericOffset(group[name]) or (alternate and numericOffset(group[alternate])) or nil
     end
+    local function resolveDump(data,version)
+        if type(data)~="table" or type(data.Offsets)~="table" then
+            return nil,"JSON response has no Offsets object"
+        end
+        if version~=activeClient then
+            return nil,"build mismatch: "..tostring(version)
+        end
+        local groups=data.Offsets
+        local anim=member(groups.Animation,"AnimationId","AnimationID")
+        if not anim or anim==0 then anim=member(groups.Misc,"AnimationId","AnimationID") end
+        local stand=member(groups.Humanoid,"PlatformStand")
+        if not anim then return nil,"AnimationId missing from Animation and Misc" end
+        if not stand then return nil,"Humanoid.PlatformStand missing" end
+        if anim%8~=0 or anim<0x80 or anim>0x400 then
+            return nil,"AnimationId offset failed range/alignment checks: "..tostring(anim)
+        end
+        if stand<0x100 or stand>0x800 then
+            return nil,"PlatformStand offset failed range checks: "..tostring(stand)
+        end
+        return {PlatformStand=stand,AnimationId=anim}
+    end
     local data,reason=fetchJson(base.."/json")
-    if not data then
-        offsetFailure=reason
-    elseif type(data.Offsets)~="table" then
-        offsetFailure="JSON response has no Offsets object"
-    else
-        -- Verified dumps may omit the embedded build identity; in that case
-        -- confirm it against the metadata route for the same requested build.
+    if data then
         local version=data["Roblox Version"] or data.version
         if version==nil then
             local meta,metaError=fetchJson(base)
             version=meta and meta.version or nil
-            if not version then offsetFailure=metaError or "missing build identity" end
+            if not version then reason=metaError or "missing build identity" end
         end
-        if version~=activeClient then
-            offsetFailure=offsetFailure or ("build mismatch: "..tostring(version))
+        offsets,offsetFailure=resolveDump(data,version)
+        if not offsets and reason then offsetFailure=reason end
+        if offsets then offsetSource="rbxoffsets" end
+    else
+        offsetFailure=reason
+    end
+    -- Some RBXOffsets verified dumps omit AnimationId. Use the independently
+    -- published Bottega dump only if it identifies the exact running build.
+    -- Never combine offsets from different dumps or accept a mismatched live build.
+    if not offsets then
+        local primaryFailure=offsetFailure
+        local alternate,alternateError=fetchJson("https://bottega-lol-offsets.vercel.app/live/offsets.json")
+        if alternate then
+            local version=alternate["Roblox Version"] or alternate.version
+            offsets,alternateError=resolveDump(alternate,version)
+        end
+        if offsets then
+            offsetSource="bottega"
+            offsetFailure=nil
+            print("[Spoofer] RBXOffsets incomplete; using Bottega for exact build "..activeClient)
         else
-            local groups=data.Offsets
-            local anim=member(groups.Animation,"AnimationId","AnimationID")
-            if not anim or anim==0 then anim=member(groups.Misc,"AnimationId","AnimationID") end
-            local stand=member(groups.Humanoid,"PlatformStand")
-            if not anim then
-                offsetFailure="AnimationId missing from Animation and Misc"
-            elseif not stand then
-                offsetFailure="Humanoid.PlatformStand missing"
-            elseif anim%8~=0 or anim<0x80 or anim>0x400 then
-                offsetFailure="AnimationId offset failed range/alignment checks: "..tostring(anim)
-            elseif stand<0x100 or stand>0x800 then
-                offsetFailure="PlatformStand offset failed range checks: "..tostring(stand)
-            else
-                offsets={PlatformStand=stand,AnimationId=anim}
-                offsetSource="rbxoffsets"
-            end
+            offsetFailure="RBXOffsets: "..tostring(primaryFailure).."; Bottega: "..tostring(alternateError)
         end
     end
 end
@@ -412,11 +430,11 @@ local CONFIG_FOLDER = "SpooferConfig"
 local CONFIG_FILE = CONFIG_FOLDER .. "\\Settings.json"
 if offsets then
     print(string.format("[Spoofer] %s Roblox %s | PlatformStand=0x%X | AnimId=0x%X",
-        offsetSource=="rbxoffsets" and "RBXOffsets auto-resolved" or "Pinned",tostring(activeClient),PLATFORMSTAND_OFFSET,ANIMATION_ID_OFFSET))
+        (offsetSource=="pinned" and "Pinned" or tostring(offsetSource).." auto-resolved"),tostring(activeClient),PLATFORMSTAND_OFFSET,ANIMATION_ID_OFFSET))
 else
     warn("[Spoofer] No validated offsets for Roblox build "..tostring(activeClient)..
         "; memory writes disabled until offsets are verified for this build")
-    if offsetFailure then warn("[Spoofer] RBXOffsets: "..offsetFailure) end
+    if offsetFailure then warn("[Spoofer] Offset resolution: "..offsetFailure) end
     print("[Spoofer] Native AnimationId property will be checked; no unverified memory writes")
     if activeClient and not activeClient:match("^version%-%x+$") then
         warn("[Spoofer] Matcha did not return an exact build hash; a dotted version cannot safely identify an offsets dump")
@@ -1208,7 +1226,7 @@ local function capability()
         if type(hum.Address)~="number" or hum.Address<65536 then return "Humanoid.Address missing" end
         local stand=memory_read("byte",hum.Address+PLATFORMSTAND_OFFSET)
         if stand~=0 and stand~=1 then return "PlatformStand memory is not boolean (0/1)" end
-        if offsetSource=="rbxoffsets" then
+        if offsetSource~="pinned" then
             local okStand,nativeStand=pcall(function() return hum.PlatformStand end)
             if okStand and type(nativeStand)=="boolean" and stand~=(nativeStand and 1 or 0) then
                 return "Auto-resolved PlatformStand offset conflicts with readable Roblox property"
@@ -1223,7 +1241,7 @@ local function capability()
                 for _,anim in ipairs(anims) do
                     local addr,old=validateAnimationMemory(anim)
                     if addr then
-                        if offsetSource~="rbxoffsets" then return nil end
+                        if offsetSource=="pinned" then return nil end
                         local memoryId=old:match("^rbxassetid://(%d+)$")
                             or old:match("^http://www%.roblox%.com/asset/%?id=(%d+)$")
                             or old:match("^https://www%.roblox%.com/asset/%?id=(%d+)$")
@@ -1242,7 +1260,7 @@ local function capability()
                 end
             end
         end
-        if offsetSource=="rbxoffsets" then
+        if offsetSource~="pinned" then
             if valid<2 then
                 return "Auto-resolved offsets require two readable AnimationId instances before writes"
             end
@@ -1253,7 +1271,7 @@ local function capability()
     end)
     if not ok then return false,"Capability read failed: "..tostring(reason) end
     if reason then return false,reason end
-    return true,(offsetSource=="rbxoffsets" and "Auto-resolved offsets validated by read-only memory checks" or "Version-pinned memory engine available").." (VISUAL playback unverified)"
+    return true,(offsetSource~="pinned" and "Auto-resolved offsets validated by read-only memory checks" or "Version-pinned memory engine available").." (VISUAL playback unverified)"
 end
 local stanceOriginals = {}
 local stanceEngineAlive = true
