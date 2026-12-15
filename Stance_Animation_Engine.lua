@@ -329,17 +329,14 @@ local SUB_MENU_MAX_ROWS = 22
 local SUB_MENU_COL_WIDTH = 175     
 local TOGGLE_KEYCODE = 115         
 
-local PINNED_OFFSETS = {
-    ["version-5a21b87bbc2641cf"]={PlatformStand=0x1D2,AnimationId=0xA8},
-}
 local okVersion, activeClient = pcall(function() return getrbxversion() end)
 if not okVersion or type(activeClient)~="string" then activeClient = nil end
-local offsets=PINNED_OFFSETS[activeClient or ""]
-local offsetSource=offsets and "pinned" or nil
+local offsets=nil
+local offsetSource=nil
 local offsetFailure=nil
-if not offsets and type(activeClient)=="string" and activeClient:match("^version%-%x+$") and type(httpget)=="function" then
-    -- Request only the running client's build. Never substitute offsets from latest.
-    local base="https://www.rbxoffsets.com/api/v1/windows/offsets/"..activeClient
+local bottegaLiveVersion=nil
+if type(activeClient)=="string" and activeClient:match("^version%-%x+$") and type(httpget)=="function" then
+    local base="https://bottega-lol-offsets.vercel.app"
     local function fetchJson(url)
         local ok,body=pcall(httpget,url)
         if not ok or type(body)~="string" or #body==0 then
@@ -389,38 +386,30 @@ if not offsets and type(activeClient)=="string" and activeClient:match("^version
         end
         return {PlatformStand=stand,AnimationId=anim}
     end
-    local data,reason=fetchJson(base.."/json")
-    if data then
-        local version=data["Roblox Version"] or data.version
-        if version==nil then
-            local meta,metaError=fetchJson(base)
-            version=meta and meta.version or nil
-            if not version then reason=metaError or "missing build identity" end
-        end
-        offsets,offsetFailure=resolveDump(data,version)
-        if not offsets and reason then offsetFailure=reason end
-        if offsets then offsetSource="rbxoffsets" end
+    -- Bottega documents the version response as plain text and the JSON
+    -- endpoint as a stable URL that follows its published LIVE build.
+    local okLive,liveBody=pcall(httpget,base.."/roblox/version")
+    if okLive and type(liveBody)=="string" then
+        bottegaLiveVersion=liveBody:match("^%s*(version%-%x+)%s*$")
+    end
+    if not bottegaLiveVersion then
+        offsetFailure="Bottega LIVE version unavailable or invalid"
+    elseif bottegaLiveVersion~=activeClient then
+        offsetFailure="Bottega LIVE build "..bottegaLiveVersion.." does not match running build "..activeClient
     else
-        offsetFailure=reason
-    end
-    -- Some RBXOffsets verified dumps omit AnimationId. Use the independently
-    -- published Bottega dump only if it identifies the exact running build.
-    -- Never combine offsets from different dumps or accept a mismatched live build.
-    if not offsets then
-        local primaryFailure=offsetFailure
-        local alternate,alternateError=fetchJson("https://bottega-lol-offsets.vercel.app/live/offsets.json")
-        if alternate then
-            local version=alternate["Roblox Version"] or alternate.version
-            offsets,alternateError=resolveDump(alternate,version)
-        end
-        if offsets then
-            offsetSource="bottega"
-            offsetFailure=nil
-            print("[Spoofer] RBXOffsets incomplete; using Bottega for exact build "..activeClient)
+        local data,reason=fetchJson(base.."/live/offsets.json")
+        if data then
+            -- Validate embedded build independently, in case LIVE changed
+            -- between the version request and the JSON download.
+            local version=data["Roblox Version"] or data.version
+            offsets,offsetFailure=resolveDump(data,version)
+            if offsets then offsetSource="bottega" end
         else
-            offsetFailure="RBXOffsets: "..tostring(primaryFailure).."; Bottega: "..tostring(alternateError)
+            offsetFailure=reason
         end
     end
+else
+    offsetFailure="Exact running Roblox build or Matcha HTTP unavailable"
 end
 local PLATFORMSTAND_OFFSET=offsets and offsets.PlatformStand or nil
 local ANIMATION_ID_OFFSET=offsets and offsets.AnimationId or nil
@@ -430,7 +419,7 @@ local CONFIG_FOLDER = "SpooferConfig"
 local CONFIG_FILE = CONFIG_FOLDER .. "\\Settings.json"
 if offsets then
     print(string.format("[Spoofer] %s Roblox %s | PlatformStand=0x%X | AnimId=0x%X",
-        (offsetSource=="pinned" and "Pinned" or tostring(offsetSource).." auto-resolved"),tostring(activeClient),PLATFORMSTAND_OFFSET,ANIMATION_ID_OFFSET))
+        "Bottega auto-resolved",tostring(activeClient),PLATFORMSTAND_OFFSET,ANIMATION_ID_OFFSET))
 else
     warn("[Spoofer] No validated offsets for Roblox build "..tostring(activeClient)..
         "; memory writes disabled until offsets are verified for this build")
@@ -1959,7 +1948,7 @@ _G.MatchaAnimationChangerPlayback = {
             "MATCHA ANIMATION CHANGER / REFERENCE ENGINE REPORT",
             "Roblox client="..tostring(activeClient),
             "Executor="..tostring((function() local ok,n,v=pcall(identifyexecutor);return ok and (tostring(n).." "..tostring(v)) or "unavailable" end)()),
-            "Pinned offsets="..tostring(offsetSource=="pinned"),
+            "Bottega LIVE build="..tostring(bottegaLiveVersion or "unavailable"),
             "Offset source="..tostring(offsetSource or "unavailable"),
             "Offset resolution error="..tostring(offsetFailure or "none"),
             "Playback backend="..(offsets and "legacy memory" or "native property (runtime verification required)"),
