@@ -386,6 +386,12 @@ if type(activeClient)=="string" and activeClient:match("^version%-%x+$") and typ
         end
         return {PlatformStand=stand,AnimationId=anim}
     end
+    -- Exact-build snapshot supplied with the Dev catalog. Never use it on another build.
+    if activeClient == "version-43c2aca1168645f1" then
+        offsets,offsetFailure=resolveDump({Offsets={Misc={AnimationId=168},Humanoid={PlatformStand=469}}},activeClient)
+        if offsets then offsetSource="bundled snapshot" end
+    end
+    if not offsets then
     -- Bottega documents the version response as plain text and the JSON
     -- endpoint as a stable URL that follows its published LIVE build.
     local okLive,liveBody=pcall(httpget,base.."/roblox/version")
@@ -408,6 +414,7 @@ if type(activeClient)=="string" and activeClient:match("^version%-%x+$") and typ
             offsetFailure=reason
         end
     end
+    end -- no matching bundled snapshot; try LIVE provider
 else
     offsetFailure="Exact running Roblox build or Matcha HTTP unavailable"
 end
