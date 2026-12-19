@@ -1520,7 +1520,17 @@ local function marketRead(path)
 end
 
 local function marketWrite(path,value)
-    local ok=pcall(function() writefile(path,HttpService:JSONEncode(value)) end)
+    local ok=pcall(function()
+        if path==MARKET_RESOLVED_FILE and type(value.packs)=="table" then
+            -- Pack edits must not erase the imported emote catalog or metadata.
+            local prior=marketRead(path) or {}
+            prior.packs=type(prior.packs)=="table" and prior.packs or {}
+            for id,record in pairs(value.packs) do prior.packs[id]=record end
+            prior.version=value.version or prior.version or 1
+            value=prior
+        end
+        writefile(path,HttpService:JSONEncode(value))
+    end)
     if not ok then market.lastError="Could not save "..path end
 end
 
