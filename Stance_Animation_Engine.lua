@@ -334,48 +334,41 @@ if not okVersion or type(activeClient)~="string" then activeClient = nil end
 local offsets=nil
 local offsetSource=nil
 local offsetFailure=nil
-local bottegaLiveVersion=nil
+local vexorLiveVersion=nil
 if type(activeClient)=="string" and activeClient:match("^version%-%x+$") and type(httpget)=="function" then
-    local base="https://bottega-lol-offsets.vercel.app"
-    local function fetchJson(url)
-        local ok,body=pcall(httpget,url)
-        if not ok or type(body)~="string" or #body==0 then
-            return nil,"empty or failed HTTP response"
-        end
+    -- Parse only the version and the two known fields. The response is data,
+    -- never executable Lua, and offsets must come from one exact-build dump.
+    local function parseVexor(body)
+        if type(body)~="string" or #body==0 then return nil,"empty response" end
         if #body>4*1024*1024 then return nil,"response exceeds 4 MiB" end
-        local parsed,data=pcall(function() return HttpService:JSONDecode(body) end)
-        if not parsed or type(data)~="table" then
-            return nil,"invalid JSON response ("..tostring(#body).." bytes)"
+        local version,values=nil,{}
+        for line in body:gmatch("[^\r\n]+") do
+            local declared=line:match("Roblox%s+Version%s*:%s*(version%-%x+)%s*$")
+            if declared then
+                if version and version~=declared then return nil,"conflicting build identifiers" end
+                version=declared
+            end
+            local group,field,raw=line:match("^%s*([%w_]+)::([%w_]+)%s*=%s*(0[xX]%x+)%s*$")
+            if group and ((group=="Animation" or group=="Misc") and (field=="AnimationId" or field=="AnimationID")
+                or group=="Humanoid" and field=="PlatformStand") then
+                local key=group.."::"..(field=="AnimationID" and "AnimationId" or field)
+                local value=tonumber(raw:sub(3),16)
+                if values[key]~=nil and values[key]~=value then
+                    return nil,"conflicting entries for "..key
+                end
+                values[key]=value
+            end
         end
-        if type(data.error)=="string" then return nil,data.error end
-        return data
-    end
-    local function numericOffset(value)
-        if type(value)=="table" then
-            value=value.offset or value.Offset or value.value or value.Value
+        vexorLiveVersion=version
+        if not version then return nil,"missing Roblox build identifier" end
+        if version~=activeClient then return nil,"Vexor build "..version.." does not match running build "..activeClient end
+        local anim=values["Animation::AnimationId"]
+        local misc=values["Misc::AnimationId"]
+        if anim and anim~=0 and misc and misc~=0 and anim~=misc then
+            return nil,"conflicting AnimationId fields"
         end
-        if type(value)=="string" then
-            local hex=value:match("^%s*0[xX](%x+)%s*$")
-            value=hex and tonumber(hex,16) or tonumber(value)
-        end
-        if type(value)=="number" and value%1==0 then return value end
-        return nil
-    end
-    local function member(group,name,alternate)
-        if type(group)~="table" then return nil end
-        return numericOffset(group[name]) or (alternate and numericOffset(group[alternate])) or nil
-    end
-    local function resolveDump(data,version)
-        if type(data)~="table" or type(data.Offsets)~="table" then
-            return nil,"JSON response has no Offsets object"
-        end
-        if version~=activeClient then
-            return nil,"build mismatch: "..tostring(version)
-        end
-        local groups=data.Offsets
-        local anim=member(groups.Animation,"AnimationId","AnimationID")
-        if not anim or anim==0 then anim=member(groups.Misc,"AnimationId","AnimationID") end
-        local stand=member(groups.Humanoid,"PlatformStand")
+        if not anim or anim==0 then anim=misc end
+        local stand=values["Humanoid::PlatformStand"]
         if not anim then return nil,"AnimationId missing from Animation and Misc" end
         if not stand then return nil,"Humanoid.PlatformStand missing" end
         if anim%8~=0 or anim<0x80 or anim>0x400 then
@@ -386,35 +379,13 @@ if type(activeClient)=="string" and activeClient:match("^version%-%x+$") and typ
         end
         return {PlatformStand=stand,AnimationId=anim}
     end
-    -- Exact-build snapshot supplied with the Dev catalog. Never use it on another build.
-    if activeClient == "version-43c2aca1168645f1" then
-        offsets,offsetFailure=resolveDump({Offsets={Misc={AnimationId=168},Humanoid={PlatformStand=469}}},activeClient)
-        if offsets then offsetSource="bundled snapshot" end
-    end
-    if not offsets then
-    -- Bottega documents the version response as plain text and the JSON
-    -- endpoint as a stable URL that follows its published LIVE build.
-    local okLive,liveBody=pcall(httpget,base.."/roblox/version")
-    if okLive and type(liveBody)=="string" then
-        bottegaLiveVersion=liveBody:match("^%s*(version%-%x+)%s*$")
-    end
-    if not bottegaLiveVersion then
-        offsetFailure="Bottega LIVE version unavailable or invalid"
-    elseif bottegaLiveVersion~=activeClient then
-        offsetFailure="Bottega LIVE build "..bottegaLiveVersion.." does not match running build "..activeClient
+    local ok,body=pcall(httpget,"https://getvexor.fyi/offsets.txt")
+    if ok then
+        offsets,offsetFailure=parseVexor(body)
+        if offsets then offsetSource="vexor" end
     else
-        local data,reason=fetchJson(base.."/live/offsets.json")
-        if data then
-            -- Validate embedded build independently, in case LIVE changed
-            -- between the version request and the JSON download.
-            local version=data["Roblox Version"] or data.version
-            offsets,offsetFailure=resolveDump(data,version)
-            if offsets then offsetSource="bottega" end
-        else
-            offsetFailure=reason
-        end
+        offsetFailure="Vexor HTTP request failed"
     end
-    end -- no matching bundled snapshot; try LIVE provider
 else
     offsetFailure="Exact running Roblox build or Matcha HTTP unavailable"
 end
@@ -426,7 +397,7 @@ local CONFIG_FOLDER = "SpooferConfig"
 local CONFIG_FILE = CONFIG_FOLDER .. "\\Settings.json"
 if offsets then
     print(string.format("[Spoofer] %s Roblox %s | PlatformStand=0x%X | AnimId=0x%X",
-        "Bottega auto-resolved",tostring(activeClient),PLATFORMSTAND_OFFSET,ANIMATION_ID_OFFSET))
+        "Vexor auto-resolved",tostring(activeClient),PLATFORMSTAND_OFFSET,ANIMATION_ID_OFFSET))
 else
     warn("[Spoofer] No validated offsets for Roblox build "..tostring(activeClient)..
         "; memory writes disabled until offsets are verified for this build")
@@ -1965,7 +1936,7 @@ _G.MatchaAnimationChangerPlayback = {
             "MATCHA ANIMATION CHANGER / REFERENCE ENGINE REPORT",
             "Roblox client="..tostring(activeClient),
             "Executor="..tostring((function() local ok,n,v=pcall(identifyexecutor);return ok and (tostring(n).." "..tostring(v)) or "unavailable" end)()),
-            "Bottega LIVE build="..tostring(bottegaLiveVersion or "unavailable"),
+            "Vexor published build="..tostring(vexorLiveVersion or "unavailable"),
             "Offset source="..tostring(offsetSource or "unavailable"),
             "Offset resolution error="..tostring(offsetFailure or "none"),
             "Playback backend="..(offsets and "legacy memory" or "native property (runtime verification required)"),
