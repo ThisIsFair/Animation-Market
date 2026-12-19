@@ -319,7 +319,7 @@ local UI = {
     caches = {}, favVer = 0, recentVer = 0, blackVer = 0,
     codeInput = "", codeOpen = false,
     emoteSearch = "", emoteFilter = "all", emoteBusy = false,
-    emoteView = "test", emoteTestId = "85402831040149",
+    emoteView = "catalog", emoteTestId = "85402831040149",
     emoteTestResult = "Ready to test Cute Wave with the R15 Animator.",
     W = 740, H = 540, W0 = 740,
     binding = nil, bindGuard = 0,
@@ -420,12 +420,47 @@ local catalogData = nil
 pcall(function()
     if isfile(CATALOG_FILE) then catalogData = UI.catalogRead(readfile(CATALOG_FILE)) end
 end)
-if not catalogData then
+-- Refresh the bundled library even when a previous local cache exists.
+-- Keep cache-only records, and continue offline if the request fails.
+do
     local ok, body = pcall(httpget, CATALOG_URL)
-    if ok and type(body) == "string" and #body > 0 then
-        catalogData = UI.catalogRead(body)
-        if catalogData then pcall(function() writefile(CATALOG_FILE, body) end) end
+    local remote = ok and type(body) == "string" and UI.catalogRead(body) or nil
+    if remote then
+        if catalogData then
+            for id, record in pairs(catalogData.packs) do
+                if remote.packs[id] == nil then remote.packs[id] = record end
+            end
+            remote.emotes = type(remote.emotes) == "table" and remote.emotes or {}
+            if type(catalogData.emotes) == "table" then
+                for id, record in pairs(catalogData.emotes) do
+                    if remote.emotes[id] == nil then remote.emotes[id] = record end
+                end
+            end
+        end
+        catalogData = remote
+        pcall(function() writefile(CATALOG_FILE, HttpService:JSONEncode(remote)) end)
     end
+end
+UI.catalogEmotes = {}
+UI.catalogEmoteSearch = ""
+UI.catalogEmotePage = 1
+if catalogData and type(catalogData.emotes) == "table" then
+    for id, record in pairs(catalogData.emotes) do
+        if type(record) == "table" then
+            local clip = tostring(record.clipId or "")
+            if clip:match("^%d+$") then
+                local name = tostring(record.name or id)
+                UI.catalogEmotes[#UI.catalogEmotes+1] = {
+                    id=tostring(id), clip=clip, name=name, search=name:lower(),
+                    creator=tostring(record.creator or "")
+                }
+            end
+        end
+    end
+    table.sort(UI.catalogEmotes,function(a,b)
+        if a.search == b.search then return a.id < b.id end
+        return a.search < b.search
+    end)
 end
 if catalogData then
     for bundle, record in pairs(catalogData.packs) do
@@ -1676,8 +1711,55 @@ local function inspectStanceEmotes()
 end
 UI.renderEmotes = function(x,y,w,h)
     txt("ROBLOX EMOTES - DEV",x+2,y+16,FS-1,TH.text,14,false,true)
-    UI.segmented(x+w-224,y,224,30,{{"test","Test ID"},{"standard","Standard"}},
+    UI.segmented(x+w-300,y,300,30,{{"catalog","Catalog"},{"test","Test ID"},{"standard","Standard"}},
         UI.emoteView,function(v) UI.emoteView=v;UI.blur() end,20,"emoteView")
+    if UI.emoteView=="catalog" then
+        UI.input(x,y+43,w,30,UI,"catalogEmoteSearch","catalogEmoteSearchBox","Search emotes by name or ID",20)
+        local found={}
+        local search=UI.catalogEmoteSearch:lower()
+        for _,record in ipairs(UI.catalogEmotes) do
+            if search=="" or record.search:find(search,1,true)
+                or record.id:find(search,1,true) or record.clip:find(search,1,true)
+                or record.creator:lower():find(search,1,true) then
+                found[#found+1]=record
+            end
+        end
+        local rowH=48
+        local perPage=math.max(1,math.floor((h-137)/rowH))
+        local pages=math.max(1,math.ceil(#found/perPage))
+        if UI.catalogEmoteLastSearch~=search then
+            UI.catalogEmoteLastSearch=search; UI.catalogEmotePage=1
+        end
+        UI.catalogEmotePage=math.max(1,math.min(pages,UI.catalogEmotePage))
+        txt(tostring(#found).." matching emotes / "..tostring(#UI.catalogEmotes).." total",x+3,y+89,FS-2,TH.sub,15)
+        local from=(UI.catalogEmotePage-1)*perPage+1
+        if #found==0 then
+            UI.emptyState(x,y+104,w,h-145,"No emotes found","Try another search or reload the catalog.")
+        end
+        for i=from,math.min(#found,from+perPage-1) do
+            local record=found[i]
+            local ry=y+104+(i-from)*rowH
+            UI.card(x,ry,w,rowH-4,12,12,nil,TH.ctl)
+            txt(fit(record.name,w-230,FS),x+12,ry+14,FS,TH.text,15,false,true)
+            txt("Clip: "..record.clip,x+12,ry+31,FS-3,TH.mute,15)
+            UI.button(x+w-184,ry+7,85,29,"Copy ID","catalogCopy"..record.id,function()
+                local ok=pcall(function() setclipboard(record.clip) end)
+                UI.toast(ok and "Animation clip ID copied" or "Clipboard unavailable",ok and "good" or "warn")
+            end,"soft",20)
+            UI.button(x+w-92,ry+7,80,29,"Use ID","catalogUse"..record.id,function()
+                UI.emoteTestId=record.clip; UI.emoteView="test"; UI.blur()
+            end,"primary",20,"Fill the existing Test ID field (playback unverified)")
+        end
+        local py=y+104+perPage*rowH
+        UI.button(x,py,76,29,"Previous","catalogPrev",UI.catalogEmotePage>1 and function()
+            UI.catalogEmotePage=UI.catalogEmotePage-1
+        end or nil,UI.catalogEmotePage>1 and "soft" or "disabled",20)
+        txt("Page "..UI.catalogEmotePage.." / "..pages,x+88,py+15,FS-2,TH.sub,15)
+        UI.button(x+w-76,py,76,29,"Next","catalogNext",UI.catalogEmotePage<pages and function()
+            UI.catalogEmotePage=UI.catalogEmotePage+1
+        end or nil,UI.catalogEmotePage<pages and "soft" or "disabled",20)
+        return
+    end
     if UI.emoteView=="test" then
         local ty=y+46
         UI.card(x,ty,w,215,22,12)
