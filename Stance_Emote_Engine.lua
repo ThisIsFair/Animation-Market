@@ -1,7 +1,7 @@
 -- One private track on the character's existing Animator. Roblox handles
 -- replication when the Animator was created on the server and the clip is allowed.
 local player = game:GetService("Players").LocalPlayer
-local Emotes = {Version = "owned-track-2"}
+local Emotes = {Version = "owned-track-3"}
 local current, closed = nil, false
 local lastId, lastName, lastError, detail
 local FADE, LOAD_TIMEOUT = 0.12, 8
@@ -166,35 +166,86 @@ local function clipId(animation)
     return uri:match("^rbxassetid://(%d+)$") or uri:match("[?&]id=(%d+)") or uri:match("^(%d+)$")
 end
 
+local function hasMethod(object, name)
+    local ok, method = pcall(function() return object[name] end)
+    return ok and type(method) == "function"
+end
+
+-- Use the Animation asset, never the game's track or a changed idle slot.
+local function existingClip(s, id)
+    local templates = {}
+    for _, child in ipairs(s.char:GetDescendants()) do
+        if child:IsA("Animation") then
+            if id and clipId(child) == id then return child, templates end
+            templates[#templates+1] = child
+        end
+    end
+    if id then
+        -- Some experiences already have a track for this clip. Load our
+        -- own track from its source so stopping never affects the original.
+        local ok, animation = pcall(function()
+            local track = s.animator:GetTrackByAnimationId("rbxassetid://"..id)
+            return track and track.Animation
+        end)
+        if ok and animation and clipId(animation) == id then return animation, templates end
+        local found, shared = pcall(function()
+            local storage = game:GetService("ReplicatedStorage")
+            for _, name in ipairs({"Emotes", "Animations", "StanceEmotes"}) do
+                local folder = storage:FindFirstChild(name)
+                if folder then
+                    for _, item in ipairs(folder:GetDescendants()) do
+                        if item:IsA("Animation") and clipId(item) == id then return item end
+                    end
+                end
+            end
+        end)
+        if found and shared then return shared, templates end
+    end
+    return nil, templates
+end
+
 local function findClip(s)
     local animate = s.char:FindFirstChild("Animate")
     local folder = animate and standard[s.name] and animate:FindFirstChild(s.name)
     local named = folder and folder:FindFirstChildOfClass("Animation")
-    if named and clipId(named) then
-        s.id = clipId(named)
+    local namedId = named and clipId(named)
+    if namedId then
+        s.id = namedId
         return named
     end
-    local template
-    for _, child in ipairs(s.char:GetDescendants()) do
-        if child:IsA("Animation") then
-            if clipId(child) == s.id then return child end
-            template = template or child
+    local existing, templates = existingClip(s, s.id)
+    if existing then return existing end
+    local reason = "No matching clip or Animation template"
+    for _, template in ipairs(templates) do
+        if s.cancelled then return nil, "Cancelled" end
+        local ok, copy = pcall(function() return template:Clone() end)
+        if ok and copy and copy ~= template then
+            local changed = pcall(function() copy.AnimationId = "rbxassetid://"..s.id end)
+            if changed and clipId(copy) == s.id then
+                s.copy = copy
+                return copy
+            end
+            destroy(copy)
+            reason = "Cloned Animation rejected the requested clip ID"
+        elseif not ok and not hasMethod(template, "Clone") then
+            reason = "No matching clip. Matcha does not expose Animation:Clone."
+        else
+            reason = "No matching clip. Character animations could not be cloned."
         end
     end
-    if not template then return nil, "No Animation template on this character" end
-    local ok, copy = pcall(function() return template:Clone() end)
-    if not ok or not copy or copy == template then return nil, "Animation cloning unavailable" end
-    s.copy = copy
-    copy.AnimationId = "rbxassetid://"..s.id
-    if clipId(copy) ~= s.id then return nil, "Could not set the requested clip ID" end
-    return copy
+    return nil, reason
 end
 
 local function prepare(s)
     local reason = interrupted(s)
     if reason then return false, "Stand still before playing an emote" end
     local clip, why = findClip(s)
-    if not clip then return false, why end
+    if not clip then
+        if not hasMethod(s.animator, "LoadAnimation") then
+            return false, "LoadAnimation unavailable. "..why
+        end
+        return false, why
+    end
     if s.cancelled then return false, "Cancelled" end
     -- Never borrow a track from Animate, even if it uses the same ID.
     local ok, track = pcall(function() return s.animator:LoadAnimation(clip) end)
@@ -269,20 +320,20 @@ function Emotes.Status()
         phase=not s and "idle" or s.reason and "stopping" or s.observed and "playing" or "loading"}
 end
 
-function Emotes.Inspect()
+function Emotes.Inspect(value)
     local s, why = rig()
     if not s then return false, why end
-    local load, clone = false, false
-    pcall(function() load = type(s.animator.LoadAnimation) == "function" end)
-    for _, child in ipairs(s.char:GetDescendants()) do
-        if child:IsA("Animation") then
-            pcall(function() clone = type(child.Clone) == "function" end)
-            break
-        end
+    local id = tostring(value or ""):match("^%s*(%d+)%s*$")
+    local load = hasMethod(s.animator, "LoadAnimation")
+    local existing, templates = existingClip(s, id)
+    local clone = false
+    for _, template in ipairs(templates) do
+        if hasMethod(template, "Clone") then clone = true break end
     end
-    local report = "R15 Animator: LoadAnimation="..tostring(load)..", Clone="..tostring(clone)
-    print("[Stance/Emotes] "..report)
-    return load, report
+    local source = existing and "matching clip" or ("Clone="..tostring(clone))
+    local report = "LoadAnimation="..tostring(load)..", "..source
+    print("[Stance/Emotes] "..report.." (clip "..(id or "unspecified")..")")
+    return load and (existing ~= nil or clone), report
 end
 
 function Emotes.Unload()

@@ -73,6 +73,51 @@ end
 
 assert(not e.PlayId("bad"))
 assert(e.Inspect())
+-- No clone support on the first template must not block the others.
+local originalList = char.GetDescendants
+local blocked = {IsA=template.IsA, Clone=function() return nil end}
+function char:GetDescendants() return {blocked, template} end
+local other = play()
+assert(other.clip.AnimationId=="rbxassetid://222222" and e.Stop())
+idle()
+assert(other.clip.destroyed)
+function char:GetDescendants() return {blocked} end
+assert(not e.PlayId("222222"))
+assert(e.Status().lastError:find("could not be cloned",1,true))
+blocked.Clone = nil
+assert(not e.PlayId("222222"))
+assert(e.Status().lastError:find("Animation:Clone",1,true))
+animator.LoadAnimation = nil
+assert(not e.PlayId("222222"))
+assert(e.Status().lastError:find("LoadAnimation unavailable",1,true))
+animator.LoadAnimation = load
+
+-- A borrowed source must never be rewritten, stopped or destroyed.
+local shared = {AnimationId="rbxassetid://222222",IsA=template.IsA,Destroy=destroy}
+local borrowed = {Animation=shared,IsPlaying=true,Stop=function(self) self.IsPlaying=false end}
+function animator:GetTrackByAnimationId() return borrowed end
+assert(e.Inspect("222222"))
+assert(play().clip==shared and e.Stop())
+idle()
+assert(borrowed.IsPlaying and not shared.destroyed)
+animator.GetTrackByAnimationId=nil
+local getService=game.GetService
+function game:GetService(name)
+    assert(name=="ReplicatedStorage")
+    return {FindFirstChild=function(_,folder)
+        if folder=="Emotes" then return {GetDescendants=function() return {shared} end} end
+    end}
+end
+assert(not e.PlayId("333333"))
+local fromFolder=play()
+assert(fromFolder.clip==shared)
+hum.MoveDirection.Magnitude=1
+idle()
+assert(fromFolder.stops==1 and not shared.destroyed and shared.AnimationId=="rbxassetid://222222")
+hum.MoveDirection.Magnitude=0
+game.GetService=getService
+char.GetDescendants=originalList
+
 local first = play("12345678901234567")
 assert(first.clip.AnimationId == "rbxassetid://12345678901234567")
 advance(0.1)

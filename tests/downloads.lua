@@ -40,12 +40,12 @@ function loadstring(body,name)
         elseif name==animation then
             _G.StanceAnimationEngine={ApplyRows=function() end}
         elseif name==emote then
-            _G.StanceEmoteEngine={PlayId=function() end,Version="owned-track-2"}
+            _G.StanceEmoteEngine={PlayId=function() end,Version="owned-track-3"}
         end
     end
 end
 
-local html="\n<!DOCTYPE html>\n"..string.rep("unavailable ",200).."owned-track-2"
+local html="\n<!DOCTYPE html>\n"..string.rep("unavailable ",200).."owned-track-3"
 reset({[dev]={html},[ui]={false},[animation]={""},[emote]={html}})
 dofile("StanceLoader.lua")
 assert(_G.StanceDevLoaderStatus=="Stance Dev launched")

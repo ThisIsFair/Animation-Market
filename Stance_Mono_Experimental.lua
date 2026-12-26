@@ -563,12 +563,12 @@ do
     if engine and type(engine.SetAutoReapply) == "function" then
         pcall(engine.SetAutoReapply, State.autoReapply)
     end
-    local url = "https://raw.githubusercontent.com/ThisIsFair/Animation-Market/Dev/Stance_Emote_Engine.lua?v=owned-track-2"
+    local url = "https://raw.githubusercontent.com/ThisIsFair/Animation-Market/Dev/Stance_Emote_Engine.lua?v=owned-track-3"
     UI.emoteEngine, UI.emoteEngineError = loadModule(url, "Stance_Emote_Engine.lua", function(body)
-        return body:match("^%s*%-%-") and body:find("owned-track-2", 1, true)
+        return body:match("^%s*%-%-") and body:find("owned-track-3", 1, true)
             and body:match("return Emotes%s*$")
     end, "StanceEmoteEngine", "PlayId")
-    if UI.emoteEngine and UI.emoteEngine.Version ~= "owned-track-2" then
+    if UI.emoteEngine and UI.emoteEngine.Version ~= "owned-track-3" then
         UI.emoteEngine, UI.emoteEngineError = nil, "Outdated emote player"
     end
 end
@@ -1718,7 +1718,7 @@ local function inspectStanceEmotes()
         UI.toast(UI.emoteTestResult,"warn")
         return
     end
-    local ok,success,reason=pcall(UI.emoteEngine.Inspect)
+    local ok,success,reason=pcall(UI.emoteEngine.Inspect,UI.emoteTestId)
     UI.emoteReport=tostring(ok and reason or success)
     UI.toast(UI.emoteReport,ok and success and "info" or "warn")
 end

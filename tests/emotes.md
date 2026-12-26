@@ -10,7 +10,9 @@ and an animation the experience can load. Keep a second player in view of the fi
 
 1. On the first client, open **Emotes → Clip ID → Inspect rig**. Record the report.
    Without LoadAnimation the player cannot start an owned track. Without Clone it
-   needs a matching Animation already on the character.
+   needs an existing Animation with the requested clip ID on the character,
+   on an existing Animator track, or in a shared Emotes, Animations or StanceEmotes
+   folder in ReplicatedStorage. Inspect reports method presence, not successful playback.
 2. Play a looping dance. Verify the second client sees the same dance. Press Stop
    without walking. Both characters' views should return to the original idle.
    Wait through another loop to check that the dance stays stopped.
