@@ -2,6 +2,21 @@ local Players     = game:GetService("Players")
 local RunService  = game:GetService("RunService")
 local HttpService = game:GetService("HttpService")
 local LocalPlayer = Players.LocalPlayer
+-- A legacy player depends on the old engine during cleanup. Let it
+-- finish before the previous UI can tear that engine down.
+do
+    local previous = _G.StanceEmotesTEST
+    if type(previous) == "table" and previous.Version ~= "track-5" then
+        local ok, released, reason = pcall(previous.Unload)
+        if not ok or released ~= true then
+            local message = "Reload paused. Previous emote cleanup failed: "
+                .. tostring(ok and reason or released)
+            _G.StanceDevLoaderStatus = message
+            warn(message)
+            return
+        end
+    end
+end
 if _G.StanceUnload then pcall(_G.StanceUnload) end
 local CENTER_BOTH_AXES = true
 local TEXT_DY          = 0
@@ -416,29 +431,58 @@ function UI.catalogRead(raw)
     if ok and type(data) == "table" and type(data.packs) == "table" then return data end
     return nil
 end
-local catalogData = nil
-pcall(function()
-    if isfile(CATALOG_FILE) then catalogData = UI.catalogRead(readfile(CATALOG_FILE)) end
-end)
--- Refresh the bundled library even when a previous local cache exists.
--- Keep cache-only records, and continue offline if the request fails.
+local catalogData, catalogWarning
 do
+    -- Only a complete pack + emote library may replace the offline copy.
+    local function validClip(value)
+        local id = tostring(value or "")
+        return #id >= 6 and #id <= 17 and id:match("^%d+$")
+    end
+    local function complete(data)
+        if not data or data.version ~= 1 or not next(data.packs) or type(data.emotes) ~= "table"
+            or not next(data.emotes) then return false end
+        for _, pack in pairs(data.packs) do
+            if type(pack) ~= "table" or type(pack.menuName) ~= "string"
+                or type(pack.rows) ~= "table" or not pack.rows[1] then return false end
+            for _, row in ipairs(pack.rows) do
+                if type(row) ~= "table" or type(row[1]) ~= "string" or not validClip(row[3]) then return false end
+            end
+        end
+        for _, emote in pairs(data.emotes) do
+            if type(emote) ~= "table" or not validClip(emote.clipId) then return false end
+        end
+        return true
+    end
+    local read, cached = pcall(function()
+        if isfile(CATALOG_FILE) then return readfile(CATALOG_FILE) end
+    end)
+    if not read or type(cached) ~= "string" then cached = nil end
     local ok, body = pcall(httpget, CATALOG_URL)
     local remote = ok and type(body) == "string" and UI.catalogRead(body) or nil
-    if remote then
-        if catalogData then
-            for id, record in pairs(catalogData.packs) do
-                if remote.packs[id] == nil then remote.packs[id] = record end
-            end
-            remote.emotes = type(remote.emotes) == "table" and remote.emotes or {}
-            if type(catalogData.emotes) == "table" then
-                for id, record in pairs(catalogData.emotes) do
-                    if remote.emotes[id] == nil then remote.emotes[id] = record end
+    if complete(remote) then
+        catalogData = remote
+        -- Keep the original bytes. Re-encoding can change empty arrays and
+        -- merging resurrects records that were removed from the library.
+        if body ~= cached then
+            local saved = pcall(function()
+                makefolder("SpooferConfig")
+                writefile(CATALOG_FILE, body)
+                assert(readfile(CATALOG_FILE) == body, "Incomplete catalog write")
+            end)
+            if not saved then
+                catalogWarning = "Catalog loaded, but the offline copy could not be updated"
+                if cached then
+                    local restored = pcall(function()
+                        writefile(CATALOG_FILE, cached)
+                        assert(readfile(CATALOG_FILE) == cached)
+                    end)
+                    if not restored then catalogWarning = "Catalog loaded. Check the offline copy before disconnecting." end
                 end
             end
         end
-        catalogData = remote
-        pcall(function() writefile(CATALOG_FILE, HttpService:JSONEncode(remote)) end)
+    elseif cached then
+        catalogData = UI.catalogRead(cached)
+        catalogWarning = "Catalog refresh failed. Using the local copy."
     end
 end
 UI.catalogEmotes = {}
@@ -2755,4 +2799,5 @@ if engine and type(engine.Status) == "function" then
 end
 if catalogError then UI.toast(catalogError, "bad")
 elseif engineError then UI.toast("Animation engine unavailable: " .. engineError, "bad")
-else UI.toast("Stance loaded: " .. tostring(#PACKS) .. " animation packs", "good") end
+elseif not catalogWarning then UI.toast("Stance loaded: " .. tostring(#PACKS) .. " animation packs", "good") end
+if catalogWarning and catalogData then UI.toast(catalogWarning, "warn") end

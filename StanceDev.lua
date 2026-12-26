@@ -10,4 +10,6 @@ if type(body) ~= "string" or #body < 1000 then
 end
 _G.StanceDevLoaderStatus = "Starting Stance Dev"
 loadstring(body)()
-_G.StanceDevLoaderStatus = "Stance Dev launched"
+if _G.StanceDevLoaderStatus == "Starting Stance Dev" then
+    _G.StanceDevLoaderStatus = "Stance Dev launched"
+end

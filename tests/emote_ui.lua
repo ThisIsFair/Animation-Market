@@ -21,6 +21,30 @@ function loadstring(src)
     local chunk = load(src)
     return function() if chunk then chunk() end end
 end
+-- A failed legacy unload must leave the old UI and its cleanup handle intact.
+local bootstrap = section("local Players", "local CENTER_BOTH_AXES")
+local wrapper = assert(load(read("StanceDev.lua")))
+local unloads, warning = 0, nil
+function warn(message) warning=message end
+_G.StanceUnload = function()
+    assert(not _G.StanceEmotesTEST, "old UI unloaded before legacy cleanup")
+    unloads = unloads + 1
+end
+local oldLoader = loadstring
+function loadstring() return bootstrap end
+for _, failure in ipairs({function() return false, "busy" end, function() error("busy") end}) do
+    _G.StanceEmotesTEST = {Unload=failure}
+    wrapper()
+    assert(unloads==0 and _G.StanceEmotesTEST and warning:find("busy"))
+    assert(_G.StanceDevLoaderStatus == warning)
+end
+_G.StanceEmotesTEST.Unload=function() _G.StanceEmotesTEST=nil return true end
+wrapper()
+assert(unloads==1 and _G.StanceDevLoaderStatus=="Stance Dev launched")
+_G.StanceUnload=nil
+loadstring=oldLoader
+print("Legacy cleanup order and reload recovery passed")
+
 UI = {}
 loader()
 local first = assert(UI.emoteEngine)
