@@ -1,7 +1,7 @@
 -- One private track on the character's existing Animator. Roblox handles
 -- replication when the Animator was created on the server and the clip is allowed.
 local player = game:GetService("Players").LocalPlayer
-local Emotes = {Version = "owned-track-1"}
+local Emotes = {Version = "owned-track-2"}
 local current, closed = nil, false
 local lastId, lastName, lastError, detail
 local FADE, LOAD_TIMEOUT = 0.12, 8
@@ -46,6 +46,10 @@ local function destroy(obj)
 end
 
 local function finish(s, message, failed)
+    for _, connection in ipairs(s.connections) do
+        pcall(function() connection:Disconnect() end)
+    end
+    s.connections = {}
     if current == s then
         current = nil
         detail = message
@@ -102,6 +106,22 @@ end
 function Emotes.Stop()
     if not current then return true, "No active emote" end
     return stop(current, "Stopped")
+end
+
+-- Events catch quick taps between polls. Matcha builds without these
+-- signals still use MoveDirection, Jump and root velocity in interrupted().
+local function watchMovement(s)
+    s.connections = {}
+    local function watch(event, reason, triggered)
+        pcall(function()
+            local connection = s.hum[event]:Connect(function(value)
+                if current == s and not s.reason and triggered(value) then stop(s, reason) end
+            end)
+            s.connections[#s.connections+1] = connection
+        end)
+    end
+    watch("Running", "Movement", function(speed) return type(speed) == "number" and speed > 0.5 end)
+    watch("Jumping", "Jump", function(active) return active == true end)
 end
 
 local function update(s)
@@ -205,6 +225,7 @@ local function play(id, name)
     if not s then return fail(why) end
     s.id, s.name, s.loading = id, name or id, true
     current, lastError, detail = s, nil, "Loading "..s.name
+    watchMovement(s)
     local ok, ready, problem = pcall(prepare, s)
     s.loading = false
     lastId, lastName = s.id, s.name

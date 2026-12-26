@@ -9,14 +9,14 @@ if previous and previous.Unload then
 end
 local function engine()
     local e = _G.StanceEmoteEngine
-    if e and e.Version == "owned-track-1" then return e end
+    if e and e.Version == "owned-track-2" then return e end
 end
 local owned
 if not engine() then
-    local url = "https://raw.githubusercontent.com/ThisIsFair/Animation-Market/Dev/Stance_Emote_Engine.lua?v=owned-track-1"
+    local url = "https://raw.githubusercontent.com/ThisIsFair/Animation-Market/Dev/Stance_Emote_Engine.lua?v=owned-track-2"
     local ok, problem = pcall(function()
         local source = httpget(url)
-        assert(type(source) == "string" and source:find("owned-track-1", 1, true), "Download failed")
+        assert(type(source) == "string" and source:find("owned-track-2", 1, true), "Download failed")
         loadstring(source)()
         owned = engine()
         assert(owned, "Emote player failed to initialize")
@@ -24,7 +24,7 @@ if not engine() then
     if not ok then warn(tostring(problem)) return end
 end
 
-local P = {Version="owned-track-1"}
+local P = {Version="owned-track-2"}
 function P.Play(id)
     local e = engine()
     if not e then return false, "Player unloaded" end

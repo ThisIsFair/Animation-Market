@@ -99,6 +99,26 @@ for _, mode in ipairs({"walk","jump","velocity","death","end","respawn"}) do
     char, hum, animator = spawnRig()
 end
 
+-- A running or jumping event can start and end between velocity samples.
+for _, event in ipairs({"Running", "Jumping"}) do
+    local callback, disconnected
+    hum[event] = {Connect=function(_, fn)
+        callback = fn
+        return {Disconnect=function() disconnected=true end}
+    end}
+    local t = play()
+    callback(false)
+    callback(0)
+    assert(t.IsPlaying)
+    callback(event=="Running" and 1 or true)
+    assert(not t.IsPlaying and t.stops==1 and disconnected)
+    hum[event] = nil
+    local replay = play()
+    callback(event=="Running" and 1 or true)
+    assert(replay.IsPlaying and e.Stop())
+    idle()
+end
+
 for _, fault in ipairs({"ignore","broken"}) do
     local t = play()
     t[fault] = true
