@@ -1,24 +1,353 @@
-local Players=game:GetService("Players")
-local player=Players.LocalPlayer
-local Emotes={}
-local allowed={wave=true,point=true,cheer=true,laugh=true,dance=true,dance2=true,dance3=true}
-local lastName,lastMethod,lastError=nil,nil,nil
-local running=false
-local function characterStatus()
-    local character=player and player.Character
-    if not character then return nil,nil,"Waiting for character" end
-    local ok,rig=pcall(function()
-        if character:FindFirstChild("LowerTorso") and character:FindFirstChild("UpperTorso") then return "R15" end
-        if character:FindFirstChild("Torso") then return "R6" end
-        return "Loading"
-    end)
-    if not ok or rig~="R15" then return nil,nil,rig=="R6" and "R6 rigs are not supported" or "Waiting for R15 rig" end
-    local humanoid=character:FindFirstChild("Humanoid")
-    if not humanoid then return nil,nil,"Waiting for Humanoid" end
-    local healthy,health=pcall(function() return humanoid.Health end)
-    if healthy and type(health)=="number" and health<=0 then return nil,nil,"Character is not alive" end
-    return character,humanoid,nil
+-- One private track on the character's existing Animator. Roblox handles
+-- replication when the Animator was created on the server and the clip is allowed.
+local player = game:GetService("Players").LocalPlayer
+local Emotes = {Version = "track-5"}
+local current, closed, nativeBusy = nil, false, false
+local lastId, lastName, lastError, detail
+local FADE, LOAD_TIMEOUT, MAX_DURATION = 0.12, 8, 35
+local standard = {
+    wave="507770239", point="507770453", cheer="507770818", laugh="507770677",
+    dance="507771019", dance2="507776043", dance3="507777268",
+}
+
+local function fail(message)
+    lastError = tostring(message)
+    return false, lastError
 end
+
+local function childOfClass(parent, name)
+    local ok, child = pcall(function() return parent:FindFirstChildOfClass(name) end)
+    if ok and child then return child end
+    return parent:FindFirstChild(name)
+end
+
+local function rig()
+    local char = player and player.Character
+    if not char then return nil, "Waiting for character" end
+    if not char:FindFirstChild("UpperTorso") or not char:FindFirstChild("LowerTorso") then
+        return nil, "Requires a loaded R15 character"
+    end
+    local hum = childOfClass(char, "Humanoid")
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not hum or not root or hum.Health <= 0 then return nil, "Waiting for a live character" end
+    local animator = childOfClass(hum, "Animator")
+    if not animator then return nil, "Waiting for the character's Animator" end
+    return {char=char, hum=hum, root=root, animator=animator}
+end
+
+local function interrupted(s)
+    if player.Character ~= s.char or s.hum.Parent ~= s.char or s.root.Parent ~= s.char
+        or s.animator.Parent ~= s.hum then return "Character changed" end
+    if s.hum.Health <= 0 then return "Character died" end
+    local ok, moving = pcall(function() return s.hum.MoveDirection.Magnitude > 0.09 end)
+    if ok and moving then return "Movement" end
+    local jumping, jump = pcall(function() return s.hum.Jump end)
+    if jumping and jump then return "Jump" end
+    local readable, v = pcall(function() return s.root.AssemblyLinearVelocity end)
+    if readable and v and (v.X*v.X + v.Z*v.Z > 4 or math.abs(v.Y) > 5) then return "Movement" end
+end
+
+local function destroy(obj)
+    if obj then pcall(function() obj:Destroy() end) end
+end
+
+local function finish(s, message, failed)
+    for _, connection in ipairs(s.connections) do
+        pcall(function() connection:Disconnect() end)
+    end
+    s.connections = {}
+    if current == s then
+        lastId, lastName = s.id, s.name
+        current = nil
+        detail = message
+        lastError = failed and message or nil
+    end
+    local track, copy = s.track, s.copy
+    s.track, s.copy = nil, nil
+    -- Let Roblox blend the pose back to the normal character animations.
+    if track and s.started then
+        task.spawn(function()
+            task.wait(FADE + 0.05)
+            destroy(track)
+            destroy(copy)
+        end)
+    else
+        destroy(track)
+        destroy(copy)
+    end
+end
+
+local function playing(track)
+    local ok, value = pcall(function() return track.IsPlaying end)
+    if ok and type(value) == "boolean" then return value end
+end
+
+-- A failed Stop must retain the handle. Refuse overlapping playback and let
+-- both the monitor and the Stop button retry the same track.
+local function stop(s, reason)
+    if current ~= s then return true, "Already stopped" end
+    s.reason = s.reason or reason
+    if s.loading and not s.started then
+        -- LoadAnimation may return after Stop, a respawn or even a reload.
+        -- The returning coroutine disposes of its own result without playing it.
+        s.cancelled = true
+        finish(s, s.reason, s.failed)
+        return true, detail
+    end
+    if s.inStop then return false, "Stop in progress" end
+    s.inStop = true
+    pcall(function() s.track:Stop(FADE) end)
+    s.inStop = false
+    if current ~= s then return true, "Already stopped" end
+    if playing(s.track) == false then
+        finish(s, s.reason, s.failed)
+        return true, detail
+    end
+    local readable, removed = pcall(function()
+        return player.Character ~= s.char or s.animator.Parent ~= s.hum or s.hum.Parent ~= s.char
+    end)
+    if readable and removed then
+        finish(s, "Previous character removed")
+        return true, detail
+    end
+    s.retryDelay = math.min((s.retryDelay or 0.2) * 2, 2)
+    s.retryAt = tick() + s.retryDelay
+    detail = "Stop unconfirmed. Retrying before another emote can play."
+    return fail(detail)
+end
+
+function Emotes.Stop()
+    if not current then return true, "No active emote" end
+    return stop(current, "Stopped")
+end
+
+-- Events catch quick taps between polls. Matcha builds without these
+-- signals still use MoveDirection, Jump and root velocity in interrupted().
+local function watchMovement(s)
+    s.connections = {}
+    local function watch(event, reason, triggered)
+        pcall(function()
+            local connection = s.hum[event]:Connect(function(value)
+                if current == s and not s.reason and triggered(value) then stop(s, reason) end
+            end)
+            s.connections[#s.connections+1] = connection
+        end)
+    end
+    watch("Running", "Movement", function(speed) return type(speed) == "number" and speed > 0.5 end)
+    watch("Jumping", "Jump", function(active) return active == true end)
+    watch("Died", "Character died", function() return true end)
+end
+
+local function update(s)
+    if s.reason then
+        if s.inStop then return end
+        if playing(s.track) == false then
+            finish(s, s.reason, s.failed)
+        elseif tick() >= s.retryAt then
+            stop(s, s.reason)
+        end
+        return
+    end
+    local reason = interrupted(s)
+    if reason then stop(s, reason) return end
+    local elapsed = tick() - s.start
+    if s.loading then
+        if elapsed >= LOAD_TIMEOUT then
+            s.failed = true
+            stop(s, "Animation load timed out")
+        end
+        return
+    end
+    local active = playing(s.track)
+    if active == nil then
+        s.failed = true
+        stop(s, "Lost track status")
+    elseif elapsed >= MAX_DURATION then
+        stop(s, "Emote time limit reached")
+    elseif active and s.track.Length > 0 then
+        if not s.observed then
+            s.observed = true
+            detail = "Playing "..s.name
+        end
+    elseif not active and s.observed then
+        finish(s, "Finished "..s.name)
+    elseif elapsed >= LOAD_TIMEOUT then
+        s.failed = true
+        stop(s, "Clip failed to load. Check the ID and experience permissions.")
+    end
+end
+
+local function monitor(s)
+    while current == s do
+        task.wait(0.06)
+        if current ~= s then return end
+        local ok, err = pcall(update, s)
+        if not ok and current == s then
+            s.failed = true
+            stop(s, "Playback interrupted: "..tostring(err))
+        end
+    end
+end
+
+local function clipId(animation)
+    local ok, uri = pcall(function() return animation.AnimationId end)
+    if not ok or type(uri) ~= "string" then return nil end
+    return uri:match("^rbxassetid://(%d+)$") or uri:match("[?&]id=(%d+)") or uri:match("^(%d+)$")
+end
+
+local function hasMethod(object, name)
+    if not object then return false end
+    local ok, method = pcall(function() return object[name] end)
+    return ok and type(method) == "function"
+end
+
+-- Use the Animation asset, never the game's track or a changed idle slot.
+local function existingClip(s, id)
+    local templates = {}
+    for _, child in ipairs(s.char:GetDescendants()) do
+        if child:IsA("Animation") then
+            if id and clipId(child) == id then return child, templates end
+            templates[#templates+1] = child
+        end
+    end
+    if id then
+        -- Some experiences already have a track for this clip. Load our
+        -- own track from its source so stopping never affects the original.
+        local ok, animation = pcall(function()
+            local track = s.animator:GetTrackByAnimationId("rbxassetid://"..id)
+            return track and track.Animation
+        end)
+        if ok and animation and clipId(animation) == id then return animation, templates end
+        local found, shared = pcall(function()
+            local storage = game:GetService("ReplicatedStorage")
+            for _, name in ipairs({"Emotes", "Animations", "StanceEmotes"}) do
+                local folder = storage:FindFirstChild(name)
+                if folder then
+                    for _, item in ipairs(folder:GetDescendants()) do
+                        if item:IsA("Animation") and clipId(item) == id then return item end
+                    end
+                end
+            end
+        end)
+        if found and shared then return shared, templates end
+    end
+    return nil, templates
+end
+
+local function findClip(s)
+    local animate = s.char:FindFirstChild("Animate")
+    local folder = animate and standard[s.name] and animate:FindFirstChild(s.name)
+    local named = folder and folder:FindFirstChildOfClass("Animation")
+    local namedId = named and clipId(named)
+    if namedId then
+        s.id = namedId
+        return named
+    end
+    local existing, templates = existingClip(s, s.id)
+    if existing then return existing end
+    local reason = "No matching clip or Animation template"
+    for _, template in ipairs(templates) do
+        if s.cancelled then return nil, "Cancelled" end
+        local ok, copy = pcall(function() return template:Clone() end)
+        if ok and copy and copy ~= template then
+            local changed = pcall(function() copy.AnimationId = "rbxassetid://"..s.id end)
+            if changed and clipId(copy) == s.id then
+                s.copy = copy
+                return copy
+            end
+            destroy(copy)
+            reason = "Cloned Animation rejected the requested clip ID"
+        elseif not ok and not hasMethod(template, "Clone") then
+            reason = "No matching clip. Matcha does not expose Animation:Clone."
+        else
+            reason = "No matching clip. Character animations could not be cloned."
+        end
+    end
+    return nil, reason
+end
+
+local function prepare(s)
+    local reason = interrupted(s)
+    if reason then return false, "Stand still before playing an emote" end
+    local clip, why = findClip(s)
+    if not clip then return false, why end
+    if s.cancelled then return false, "Cancelled" end
+    -- Never borrow a track from Animate, even if it uses the same ID.
+    local ok, track = pcall(function() return s.animator:LoadAnimation(clip) end)
+    if not ok or not track then return false, "Animator:LoadAnimation unavailable or clip denied" end
+    s.track = track
+    if s.cancelled then return false, "Cancelled" end
+    if playing(track) ~= false or not hasMethod(track, "Stop") or not hasMethod(track, "Play")
+        or type(track.Length) ~= "number" then
+        return false, "Runtime cannot monitor and stop animation tracks"
+    end
+    if Enum and Enum.AnimationPriority then track.Priority = Enum.AnimationPriority.Action end
+    -- Leave loop behavior at the asset default on both clients. Local
+    -- Looped overrides need not replicate. Always stop long-running clips.
+    reason = interrupted(s)
+    if reason or s.cancelled then return false, reason or "Cancelled" end
+    s.started = true
+    if track:Play(FADE) == false then return false, "Animation play rejected" end
+    return true
+end
+
+local function playableRig()
+    local ok, s, why = pcall(rig)
+    if not ok then return nil, "Character changing. Wait for your R15 character." end
+    if not s then return nil, why end
+    if not hasMethod(s.animator, "LoadAnimation") then
+        return nil, "LoadAnimation unavailable in this runtime. Use Standard /e."
+    end
+    return s
+end
+
+function Emotes.CanPlay()
+    if closed then return false, "Emote player unloaded" end
+    local s, why = playableRig()
+    return s ~= nil, why
+end
+
+local function play(id, name)
+    if closed then return fail("Emote player unloaded") end
+    if nativeBusy then return fail("Standard emote request in progress") end
+    if current then
+        if current.reason then return false, detail or "Stop in progress" end
+        local stopped, why = stop(current, "Switched emote")
+        if not stopped then return false, why end
+    end
+    local s, why = playableRig()
+    if not s then return fail(why) end
+    s.id, s.name, s.loading = id, name or id, true
+    current, lastError, detail = s, nil, "Loading "..s.name
+    s.start = tick()
+    watchMovement(s)
+    task.spawn(function() monitor(s) end)
+    local ok, ready, problem = pcall(prepare, s)
+    s.loading = false
+    if current ~= s then
+        finish(s, "Cancelled")
+        return false, s.reason or "Cancelled"
+    end
+    if not ok or not ready then
+        local message = tostring(ok and problem or ready)
+        if not s.started then
+            finish(s, message, true)
+        else
+            s.failed = true
+            stop(s, message)
+        end
+        return false, message
+    end
+    return true, detail
+end
+
+function Emotes.PlayId(value)
+    local id = tostring(value or ""):match("^%s*(%d+)%s*$")
+    if not id or id:match("^0+$") or #id < 6 or #id > 17 then return fail("Enter a 6-17 digit animation clip ID") end
+    return play(id)
+end
+Emotes.PlayIdAnimator = Emotes.PlayId
+
 local function tap(vk)
     local pressed=keypress(vk)
     if pressed==false then return false end
@@ -28,14 +357,14 @@ local function tap(vk)
     return true
 end
 local function keyboardEmote(name)
-    if not allowed[name] then return false,"Only standard /e commands support the keyboard fallback" end
+    if not standard[name] then return false,"Only standard /e commands support the keyboard fallback" end
     if type(keypress)~="function" or type(keyrelease)~="function" or type(isrbxactive)~="function" then
         return false,"Keyboard input unavailable in Matcha"
     end
-    if not isrbxactive() then return false,"Focus the Roblox window first" end
+    if closed or not isrbxactive() then return false,"Focus the Roblox window first" end
     if not tap(0xBF) then return false,"Could not open Roblox chat" end
     task.wait(0.22)
-    if not isrbxactive() then return false,"Roblox lost focus before typing" end
+    if closed or not isrbxactive() then return false,"Roblox lost focus before typing" end
     keypress(0x11)
     tap(0x41)
     keyrelease(0x11)
@@ -43,323 +372,94 @@ local function keyboardEmote(name)
     for i=1,#command do
         local ch=command:sub(i,i)
         local vk=ch=="/" and 0xBF or (ch==" " and 0x20 or string.byte(ch:upper()))
-        if not isrbxactive() or not tap(vk) then return false,"Keyboard command was interrupted" end
+        if closed or not isrbxactive() or not tap(vk) then return false,"Keyboard command was interrupted" end
     end
     task.wait(0.10)
-    if not isrbxactive() then return false,"Roblox lost focus before sending" end
+    if closed or not isrbxactive() then return false,"Roblox lost focus before sending" end
     if not tap(0x0D) then return false,"Could not submit emote command" end
     return true,"Keyboard command sent (visual playback not verified)"
 end
-function Emotes.Play(value,useKeyboard)
-    if running then return false,"An emote request is already in progress" end
-    if type(value)~="string" then return false,"Enter an emote name" end
-    local name=value:lower():match("^%s*(.-)%s*$")
-    if #name==0 or #name>40 or not name:match("^[a-z0-9_]+$") then return false,"Invalid emote name" end
-    local character,humanoid,reason=characterStatus()
-    if not humanoid then lastError=reason;return false,reason end
-    running=true
-    local ok,played=pcall(function() return humanoid:PlayEmoteAsync(name) end)
-    if ok and played==true then
-        running=false
-        lastName,lastMethod,lastError=name,"Roblox native async",nil
-        return true,"Roblox started "..name
+-- When a runtime lacks track controls, Roblox can still handle its own
+-- standard emotes. A native /e has no owned track and ends on movement.
+local function nativePlay(name, useKeyboard)
+    local char = player and player.Character
+    local hum = char and childOfClass(char, "Humanoid")
+    if not hum or hum.Health <= 0 then return false, "Waiting for a live character" end
+    for _, method in ipairs({"PlayEmoteAsync", "PlayEmote"}) do
+        local ok, played = pcall(function() return hum[method](hum, name) end)
+        if closed or player.Character ~= char then return false, "Cancelled" end
+        if ok and played == true then return true, "Roblox started "..name..". Move to stop." end
     end
-    local legacyOk,legacyPlayed=pcall(function() return humanoid:PlayEmote(name) end)
-    if legacyOk and legacyPlayed==true then
-        running=false
-        lastName,lastMethod,lastError=name,"Roblox native legacy",nil
-        return true,"Roblox started "..name
-    end
-    if useKeyboard==true and allowed[name] then
-        local sent,detail=keyboardEmote(name)
-        running=false
-        if sent then
-            lastName,lastMethod,lastError=name,"Keyboard /e",nil
-            return true,detail
-        end
-        lastError=detail
-        return false,detail
-    end
-    running=false
-    lastError="Native emote method unavailable or emote not equipped; try Copy /e, or enable experimental keyboard fallback"
-    return false,lastError
+    if useKeyboard == true then return keyboardEmote(name) end
+    return false, "Native emote unavailable. Try Copy /e."
 end
 
-local directTrack,directClip,directToken=nil,nil,0
-local lastAssetId,lastDetail=nil,nil
-
-local function dropClip(clip)
-    if clip then pcall(function() clip:Destroy() end) end
-end
-
-local function legacyStop()
-    directToken=directToken+1
-    local track,clip=directTrack,directClip
-    directTrack,directClip=nil,nil
-    if track then pcall(function() track:Stop(0.12) end) end
-    dropClip(clip)
-    if track then lastDetail="Stopped Stance's custom animation track" end
-    return track~=nil,track and "Stopped custom emote" or "No Stance custom emote is playing"
-end
-Emotes.Stop=legacyStop
-
-local TEST_URL="https://raw.githubusercontent.com/ThisIsFair/Animation-Market/Dev/StanceEmotesTEST.lua"
-local function idleSlot()
-    local t=_G.StanceEmotesTEST
-    if type(t)=="table" and type(t.Play)=="function" and type(t.IsActive)=="function" then return t end
-    if type(httpget)~="function" or type(loadstring)~="function" then
-        return nil,"Matcha HTTP/loadstring is unavailable"
-    end
-    local ok,src=pcall(httpget,TEST_URL)
-    if not ok or type(src)~="string" or #src<5000 then return nil,"Could not download StanceEmotesTEST.lua" end
-    local compiled,fn=pcall(function() return loadstring(src) end)
-    if not compiled or type(fn)~="function" then return nil,"Matcha could not compile StanceEmotesTEST.lua" end
-    local launched,err=pcall(fn)
-    t=_G.StanceEmotesTEST
-    if not launched or type(t)~="table" or type(t.IsActive)~="function" then
-        return nil,"Emote player failed to start: "..tostring(err or "old StanceEmotesTEST cached; rejoin")
-    end
-    return t
-end
-function Emotes.Stop()
-    local t=_G.StanceEmotesTEST
-    if type(t)=="table" and type(t.IsActive)=="function" and t.IsActive() then
-        local ok,success,detail=pcall(t.Stop)
-        lastDetail=tostring(ok and detail or success)
-        return ok and success==true,lastDetail
-    end
-    return legacyStop()
-end
-function Emotes.PlayId(value)
-    local id=tostring(value or ""):match("^%s*(%d+)%s*$")
-    if not id or #id<6 or #id>17 then
-        lastError="Enter a numeric animation clip ID (6-17 digits)"
-        return false,lastError
-    end
-    local t,why=idleSlot()
-    if not t then lastError=why;return false,why end
-    local ok,success,detail=pcall(t.Play,id)
-    if not ok then lastError=tostring(success);return false,lastError end
-    if success~=true then lastError=tostring(detail);return false,lastError end
-    lastAssetId,lastName,lastMethod,lastError=id,"Custom clip","Idle-slot swap",nil
-    lastDetail=tostring(detail)
-    return true,lastDetail
-end
-
-local function locateAnimator(humanoid)
-    local ok,animator=pcall(function() return humanoid:FindFirstChildOfClass("Animator") end)
-    if ok and animator then return animator end
-    ok,animator=pcall(function() return humanoid:FindFirstChild("Animator") end)
-    return ok and animator or nil
-end
-
-local function findClipTemplate(character)
-    local ok,items=pcall(function() return character:GetDescendants() end)
-    if not ok or type(items)~="table" then return nil end
-    for _,item in ipairs(items) do
-        local valid,yes=pcall(function()
-            return item:IsA("Animation")
-        end)
-        if valid and yes then return item end
-    end
-    return nil
-end
-
-function Emotes.PlayIdAnimator(value)
-    if running then return false,"Another emote request is already running" end
-    local id=tostring(value or ""):match("^%s*(%d+)%s*$")
-    if not id or #id<6 or #id>17 then
-        lastError="Enter a numeric animation asset ID (6-17 digits)"
-        return false,lastError
-    end
-    local character,humanoid,reason=characterStatus()
-    if not humanoid then lastError=reason;return false,reason end
-    local animator=locateAnimator(humanoid)
-    if not animator then
-        lastError="No Animator found under your character's Humanoid"
-        return false,lastError
-    end
-    running=true
-    local uri="rbxassetid://"..id
-    local track,clip,method=nil,nil,nil
-    local existingOK,existing=pcall(function() return animator:GetTrackByAnimationId(uri) end)
-    if existingOK and existing then
-        track,method=existing,"Animator existing track"
-    end
-    if not track then
-        local template=findClipTemplate(character)
-        if not template then
-            running=false
-            lastError="No Animation template in character. Matcha cannot use Instance.new; cannot safely load this ID."
-            return false,lastError
-        end
-        local cloned,copy=pcall(function() return template:Clone() end)
-        if not cloned or not copy then
-            running=false
-            lastError="Matcha does not allow cloning an Animation template"
-            return false,lastError
-        end
-        clip=copy
-        local changed=pcall(function() clip.AnimationId=uri end)
-        if not changed then
-            dropClip(clip)
-            running=false
-            lastError="Matcha cannot set AnimationId on the cloned animation"
-            return false,lastError
-        end
-        local readOK,readId=pcall(function() return clip.AnimationId end)
-        if not readOK or tostring(readId):match("(%d+)")~=id then
-            dropClip(clip)
-            running=false
-            lastError="Cloned AnimationId did not retain the requested ID; playback blocked to protect current animations"
-            return false,lastError
-        end
-        local loaded,loadedTrack=pcall(function() return animator:LoadAnimation(clip) end)
-        if not loaded or not loadedTrack then
-            dropClip(clip)
-            running=false
-            lastError="Animator:LoadAnimation unavailable or Roblox rejected the asset (may be an emote item ID, not a playable clip)"
-            return false,lastError
-        end
-        track,method=loadedTrack,"Animator:LoadAnimation"
-    end
-    Emotes.Stop()
-    pcall(function() track.Priority=Enum.AnimationPriority.Action end)
-    local started,startReason=pcall(function() track:Play(0.1) end)
-    if not started then
-        dropClip(clip)
-        running=false
-        lastError="AnimationTrack:Play unavailable or rejected: "..tostring(startReason)
-        return false,lastError
-    end
-    directTrack,directClip=track,clip
-    lastAssetId,lastName,lastMethod,lastError=id,"Cute Wave (asset test)",method,nil
-    lastDetail="Play request sent; visual playback/replication not verified"
-    local token=directToken
-    running=false
-    task.spawn(function()
-        local handles={}
-        local function monitor(signal,kind)
-            pcall(function()
-                local conn=signal:Connect(function(value)
-                    if directToken~=token then return end
-                    if kind=="speed" and type(value)=="number" and value<1 then return end
-                    if kind=="jump" and value~=true then return end
-                    Emotes.Stop()
-                    lastDetail="Movement event detected; emote stopped"
-                end)
-                handles[#handles+1]=conn
-            end)
-        end
-        pcall(function() monitor(humanoid.Running,"speed") end)
-        pcall(function() monitor(humanoid.Jumping,"jump") end)
-        local begun=tick()
-        while directToken==token and directTrack==track do
-            task.wait(0.13)
-            local currentChar=player and player.Character
-            if currentChar~=character then
-                Emotes.Stop()
-                lastDetail="Character changed; emote stopped"
-                break
-            end
-            local moved,moveAmount=pcall(function() return humanoid.MoveDirection.Magnitude end)
-            if moved and type(moveAmount)=="number" and moveAmount>0.08 then
-                Emotes.Stop()
-                lastDetail="Movement detected; emote stopped"
-                break
-            end
-            local healthy,health=pcall(function() return humanoid.Health end)
-            if healthy and type(health)=="number" and health<=0 then
-                Emotes.Stop()
-                lastDetail="Character died; emote stopped"
-                break
-            end
-            if tick()-begun>0.8 then
-                local ok,playing=pcall(function() return track.IsPlaying end)
-                if ok and playing==false then
-                    Emotes.Stop()
-                    lastDetail="Animation finished or stopped"
-                    break
-                end
-            end
-        end
-        for _,conn in ipairs(handles) do pcall(function() conn:Disconnect() end) end
-    end)
-    return true,"Play request sent for "..id.."; check whether it moves your character"
-end
-
-function Emotes.Inspect()
-    local character,humanoid,reason=characterStatus()
-    if not humanoid then return false,reason end
-    local animate=character:FindFirstChild("Animate")
-    if not animate then return false,"No Animate object found on your R15 character" end
-    local names={"wave","point","laugh","cheer","dance","dance2","dance3","emote"}
-    local lines={"[Stance/Emotes] Read-only R15 emote capability report"}
-    local found,clips=0,0
-    for _,name in ipairs(names) do
-        local folder=animate:FindFirstChild(name)
-        if not folder then
-            lines[#lines+1]=name..": absent"
-        else
-            found=found+1
-            local got,children=pcall(function() return folder:GetChildren() end)
-            local count=0
-            if got and type(children)=="table" then
-                for _,child in ipairs(children) do
-                    local valid,isAnimation=pcall(function() return child:IsA("Animation") end)
-                    if valid and isAnimation then
-                        count=count+1
-                        clips=clips+1
-                        local ok,id=pcall(function() return child.AnimationId end)
-                        local readable=ok and tostring(id) or "not exposed"
-                        local supportsClone=false
-                        pcall(function() supportsClone=type(child.Clone)=="function" end)
-                        lines[#lines+1]=name.."/"..tostring(child.Name)
-                            ..": AnimationId="..readable..", Clone="..tostring(supportsClone)
-                    end
-                end
-            end
-            if count==0 then
-                lines[#lines+1]=name..": present, no readable Animation children"
-            end
-        end
-    end
-    local animator=humanoid:FindFirstChildOfClass("Animator")
-    local loadMethod,existingMethod="missing","missing"
-    if animator then
-        pcall(function() loadMethod=tostring(type(animator.LoadAnimation)) end)
-        pcall(function() existingMethod=tostring(type(animator.GetTrackByAnimationId)) end)
-    end
-    lines[#lines+1]="Animator: "..tostring(animator~=nil)
-        .."; LoadAnimation="..loadMethod.."; GetTrackByAnimationId="..existingMethod
-    lines[#lines+1]="Found "..found.." emote folders / "..clips.." animation clips"
-    for _,line in ipairs(lines) do print(line) end
-    lastDetail="Read-only emote inspection: "..found.." folders, "..clips.." clips. Full report in Matcha console."
-    return true,lastDetail
+function Emotes.Play(value, useKeyboard)
+    local name = tostring(value or ""):lower():match("^%s*(.-)%s*$")
+    if not standard[name] then return fail("Unknown standard emote") end
+    if closed then return fail("Emote player unloaded") end
+    if nativeBusy then return fail("Standard emote request in progress") end
+    if current or Emotes.CanPlay() then return play(standard[name], name) end
+    nativeBusy = true
+    local ok, success, message = pcall(nativePlay, name, useKeyboard)
+    nativeBusy = false
+    if not ok or not success then return fail(ok and message or success) end
+    lastId, lastName, lastError, detail = nil, name, nil, message
+    return true, message
 end
 
 function Emotes.Command(value)
-    local name=tostring(value or ""):lower()
-    if not allowed[name] then return nil,"No standard /e command for this emote" end
+    local name = tostring(value or ""):lower()
+    if not standard[name] then return nil, "Unknown standard emote" end
     return "/e "..name
 end
+
 function Emotes.Status()
-    local _,_,reason=characterStatus()
-    local t=_G.StanceEmotesTEST
-    if type(t)=="table" and type(t.Info)=="function" then
-        local okI,info=pcall(t.Info)
-        if okI and type(info)=="table" then
-            return {rigReady=reason==nil,reason=reason,busy=running,lastName=lastName,lastMethod=lastMethod,
-                lastError=lastError,lastAssetId=info.clip or lastAssetId,active=info.active==true,
-                detail=info.last or lastDetail}
-        end
+    local s = current
+    return {active=s ~= nil, busy=nativeBusy or (s and s.loading) or false, lastAssetId=s and s.id or lastId,
+        lastName=s and s.name or lastName, lastError=lastError, detail=detail,
+        phase=not s and "idle" or s.reason and "stopping" or s.observed and "playing" or "loading"}
+end
+
+function Emotes.Inspect(value)
+    local s, why = rig()
+    if not s then return false, why end
+    local id = tostring(value or ""):match("^%s*(%d+)%s*$")
+    local load = hasMethod(s.animator, "LoadAnimation")
+    local existing, templates = existingClip(s, id)
+    local clone = false
+    for _, template in ipairs(templates) do
+        if hasMethod(template, "Clone") then clone = true break end
     end
-    return {rigReady=reason==nil,reason=reason,busy=running,lastName=lastName,lastMethod=lastMethod,lastError=lastError,lastAssetId=lastAssetId,active=directTrack~=nil,detail=lastDetail}
+    local source = existing and "matching clip" or ("Clone="..tostring(clone))
+    local report = "LoadAnimation="..tostring(load)..", "..source
+    print("[Stance/Emotes] "..report.." (clip "..(id or "unspecified")..")")
+    return load and (existing ~= nil or clone), report
 end
-_G.StanceEmoteEngine=Emotes
-_G.StanceEmoteEngineUnload=function()
-    Emotes.Stop()
-    running=false
-    _G.StanceEmoteEngine=nil
-    _G.StanceEmoteEngineUnload=nil
+
+function Emotes.Unload()
+    closed = true
+    local ok, message = Emotes.Stop()
+    if not ok then return false, message end
+    if _G.StanceEmoteEngine == Emotes then
+        _G.StanceEmoteEngine, _G.StanceEmoteEngineUnload = nil, nil
+    end
+    return true, message
 end
+
+-- A standalone legacy player may still own an idle override on hot reload.
+local legacy = _G.StanceEmotesTEST
+if legacy and legacy.Version ~= Emotes.Version and legacy.Unload then
+    local ok, result = pcall(legacy.Unload)
+    if not ok or result ~= true then
+        warn("Previous emote player could not release its idle override")
+        return
+    end
+end
+if _G.StanceEmoteEngineUnload then
+    local ok, result = pcall(_G.StanceEmoteEngineUnload)
+    if not ok or result == false then return end
+end
+_G.StanceEmoteEngine = Emotes
+_G.StanceEmoteEngineUnload = Emotes.Unload
+return Emotes

@@ -320,7 +320,7 @@ local UI = {
     codeInput = "", codeOpen = false,
     emoteSearch = "", emoteFilter = "all", emoteBusy = false,
     emoteView = "catalog", emoteTestId = "85402831040149",
-    emoteTestResult = "Ready to test Cute Wave with the R15 Animator.",
+    emoteTestResult = nil,
     W = 740, H = 540, W0 = 740,
     binding = nil, bindGuard = 0,
 }
@@ -510,17 +510,22 @@ if engine and type(engine.SetAutoReapply)=="function" then
     pcall(engine.SetAutoReapply,State.autoReapply)
 end
 do
-local EMOTE_ENGINE_URL = "https://raw.githubusercontent.com/ThisIsFair/Animation-Market/Dev/Stance_Emote_Engine.lua"
+local EMOTE_ENGINE_URL = "https://raw.githubusercontent.com/ThisIsFair/Animation-Market/Dev/Stance_Emote_Engine.lua?v=track-5"
 UI.emoteEngine,UI.emoteEngineError=nil,nil
-if type(_G.StanceEmoteEngineUnload)=="function" then pcall(_G.StanceEmoteEngineUnload) end
 if type(httpget)=="function" and type(loadstring)=="function" then
     local ok,err=pcall(function()
         local src=httpget(EMOTE_ENGINE_URL)
-        assert(type(src)=="string" and #src>1000,"Emote adapter download failed")
-        loadstring(src)()
-        UI.emoteEngine=_G.StanceEmoteEngine
-        assert(type(UI.emoteEngine)=="table" and type(UI.emoteEngine.Play)=="function",
-            "Emote adapter did not initialize")
+        assert(type(src)=="string" and src:match("^%s*%-%-") and src:find("track-5",1,true)
+            and src:match("return Emotes%s*$"), "Emote adapter missing or outdated")
+        -- Matcha drops chunk returns. Require a fresh registration, including on reload.
+        local previous=_G.StanceEmoteEngine
+        loadstring(src, "Stance_Emote_Engine.lua")()
+        local adapter=_G.StanceEmoteEngine
+        assert(type(adapter)=="table" and adapter~=previous and adapter.Version=="track-5"
+            and type(adapter.PlayId)=="function" and type(adapter.Stop)=="function"
+            and type(adapter.Status)=="function" and type(adapter.CanPlay)=="function",
+            "Emote adapter did not initialize or the previous track is still stopping")
+        UI.emoteEngine=adapter
     end)
     if not ok then UI.emoteEngineError=tostring(err) end
 else
@@ -1636,67 +1641,51 @@ local function toggleEmoteFavorite(name)
     end
     markDirty()
 end
-local function playStanceEmote(name)
+-- Invalidate queued UI work on Stop. A late result must not hide the menu
+-- or replace the status of a newer request.
+local emoteRequest=0
+local function requestEmote(name)
     if UI.emoteBusy then return end
-    if not UI.emoteEngine or type(UI.emoteEngine.Play)~="function" then
-        UI.toast("Emote adapter unavailable: "..tostring(UI.emoteEngineError),"bad")
+    local adapter=UI.emoteEngine
+    if not adapter then
+        UI.toast(UI.emoteEngineError or "Emote adapter unavailable","bad")
         return
     end
+    emoteRequest=emoteRequest+1
+    local request=emoteRequest
+    local requested=UI.emoteTestId
+    local keyboard=name~=nil and State.emoteChatFallback==true and not adapter.CanPlay()
     UI.emoteBusy=true
-    local allowKeyboard=State.emoteChatFallback==true
-    local wasVisible=UI.visible
-    if allowKeyboard then
-        UI.visible=false
-        UI.blur()
-        UI.syncInput(true)
-    end
+    UI.emoteTestResult=nil
+    if keyboard then UI.visible=false end
+    UI.blur()
     task.spawn(function()
-        if allowKeyboard then task.wait(0.16) end
-        local ok,success,detail=pcall(UI.emoteEngine.Play,name,allowKeyboard)
+        if keyboard then task.wait(0.16) end
+        if not alive or emoteRequest~=request then return end
+        local ok,success,detail
+        if name then
+            ok,success,detail=pcall(adapter.Play,name,keyboard)
+        else
+            ok,success,detail=pcall(adapter.PlayId,requested)
+        end
+        if not alive or emoteRequest~=request then return end
         UI.emoteBusy=false
         if not ok or not success then
-            if wasVisible and allowKeyboard then UI.visible=true end
-            UI.toast("Emote could not play: "..tostring(ok and detail or success),"warn")
-        elseif detail and tostring(detail):find("Keyboard command sent",1,true) then
+            if keyboard then UI.visible=true; UI.syncInput(true) end
+            UI.emoteTestResult=tostring(ok and detail or success)
+            UI.toast(UI.emoteTestResult,"warn")
+        elseif keyboard then
             UI.toast(tostring(detail),"info")
-        else
-            UI.toast("Emote requested: "..name,"good")
-            UI.visible=false
-            UI.syncInput(true)
-        end
-    end)
-end
-local function tryEmoteId()
-    if UI.emoteBusy then return end
-    if not UI.emoteEngine or type(UI.emoteEngine.PlayId)~="function" then
-        UI.emoteTestResult="Emote module missing PlayId; reload StanceDev."
-        UI.toast(UI.emoteTestResult,"bad")
-        return
-    end
-    UI.emoteBusy=true
-    local requested=UI.emoteTestId
-    task.spawn(function()
-        local ok,success,detail=pcall(UI.emoteEngine.PlayId,requested)
-        UI.emoteBusy=false
-        UI.emoteTestResult=tostring(ok and detail or success)
-        if ok and success then
-            UI.toast("Custom emote request sent (check visually)","info")
-            UI.visible=false
-            UI.syncInput(true)
-        else
-            UI.toast("Emote test failed; check Test status","warn")
         end
     end)
 end
 local function stopEmoteId()
-    if UI.emoteEngine and type(UI.emoteEngine.Stop)=="function" then
-        local ok,stopped,reason=pcall(UI.emoteEngine.Stop)
-        UI.emoteTestResult=tostring(ok and reason or stopped)
-        UI.toast(UI.emoteTestResult,"info")
-    else
-        UI.emoteTestResult="No custom emote adapter loaded"
-        UI.toast(UI.emoteTestResult,"warn")
-    end
+    if not UI.emoteEngine then return end
+    emoteRequest=emoteRequest+1
+    UI.emoteBusy=false
+    local ok,stopped,reason=pcall(UI.emoteEngine.Stop)
+    UI.emoteTestResult=nil
+    UI.toast(tostring(ok and reason or stopped),ok and stopped and "info" or "warn")
 end
 local function inspectStanceEmotes()
     if not UI.emoteEngine or type(UI.emoteEngine.Inspect)~="function" then
@@ -1704,14 +1693,25 @@ local function inspectStanceEmotes()
         UI.toast(UI.emoteTestResult,"warn")
         return
     end
-    local ok,success,reason=pcall(UI.emoteEngine.Inspect)
+    local ok,success,reason=pcall(UI.emoteEngine.Inspect,UI.emoteTestId)
     UI.emoteTestResult=tostring(ok and reason or success)
     UI.toast(ok and success and "Emote probe printed to Matcha console"
         or "Emote probe failed; see status",ok and success and "info" or "warn")
 end
 UI.renderEmotes = function(x,y,w,h)
-    txt("ROBLOX EMOTES - DEV",x+2,y+16,FS-1,TH.text,14,false,true)
-    UI.segmented(x+w-300,y,300,30,{{"catalog","Catalog"},{"test","Test ID"},{"standard","Standard"}},
+    local status=UI.emoteEngine and UI.emoteEngine.Status() or {}
+    local reported=UI.emoteEngineError or UI.emoteTestResult or status.lastError or status.detail or "Ready"
+    if UI.emoteBusy and not status.active and status.busy then reported="Requesting standard emote..." end
+    if status.active or (UI.emoteBusy and not status.busy) then
+        UI.button(x,y,66,30,"Stop","emoteStop",stopEmoteId,"danger",20,"Stop the current emote")
+        reported=status.active and status.detail or "Loading..."
+        txt(fit(reported,w-385,FS-2),x+76,y+16,FS-2,TH.text,14)
+        UI.reg(x+74,y,w-380,30,"emoteActiveStatus",nil,reported)
+    else
+        txt(fit(reported,w-310,FS-2),x+2,y+16,FS-2,TH.text,14)
+        UI.reg(x,y,w-308,30,"emoteSummary",nil,reported)
+    end
+    UI.segmented(x+w-300,y,300,30,{{"catalog","Catalog"},{"test","Clip ID"},{"standard","Standard"}},
         UI.emoteView,function(v) UI.emoteView=v;UI.blur() end,20,"emoteView")
     if UI.emoteView=="catalog" then
         UI.input(x,y+43,w,30,UI,"catalogEmoteSearch","catalogEmoteSearchBox","Search emotes by name or ID",20)
@@ -1748,7 +1748,7 @@ UI.renderEmotes = function(x,y,w,h)
             end,"soft",20)
             UI.button(x+w-92,ry+7,80,29,"Use ID","catalogUse"..record.id,function()
                 UI.emoteTestId=record.clip; UI.emoteView="test"; UI.blur()
-            end,"primary",20,"Fill the existing Test ID field (playback unverified)")
+            end,"primary",20,"Open this clip in the player")
         end
         local py=y+104+perPage*rowH
         UI.button(x,py,76,29,"Previous","catalogPrev",UI.catalogEmotePage>1 and function()
@@ -1763,35 +1763,30 @@ UI.renderEmotes = function(x,y,w,h)
     if UI.emoteView=="test" then
         local ty=y+46
         UI.card(x,ty,w,215,22,12)
-        txt("Cute Wave / arbitrary ID test",x+18,ty+28,FS+2,TH.text,15,false,true)
-        txt("Swaps your idle clip so others see it. Move to cancel. Needs no active Stance pack.",
+        txt("Play an R15 animation",x+18,ty+28,FS+2,TH.text,15,false,true)
+        txt("Move or jump to stop. Keep the cursor off the menu for movement input.",
             x+18,ty+50,FS-3,TH.mute,15)
         txt("ANIMATION ASSET ID",x+18,ty+77,FS-3,TH.sub,15)
         UI.input(x+18,ty+89,w-36,34,UI,"emoteTestId","emoteAssetId","85402831040149",20)
-        UI.button(x+18,ty+136,115,34,UI.emoteBusy and "Working..." or "Play test",
-            "emotePlayId",not UI.emoteBusy and tryEmoteId or nil,
-            UI.emoteBusy and "disabled" or "primary",20,
-            "Stand still first. Plays by swapping your idle clip; any movement key cancels")
+        local canPlay,reason=false,UI.emoteEngineError
+        if UI.emoteEngine then canPlay,reason=UI.emoteEngine.CanPlay() end
+        if not canPlay and not status.active and not UI.emoteTestResult then
+            reported=reason or "Emote adapter unavailable"
+        end
+        local enabled=canPlay and not UI.emoteBusy and status.phase~="stopping"
+        UI.button(x+18,ty+136,115,34,UI.emoteBusy and "Working..." or "Play",
+            "emotePlayId",enabled and function() requestEmote() end or nil,
+            enabled and "primary" or "disabled",20,
+            reason or "Stand still first. Requires Animator support and an allowed animation.")
         UI.button(x+144,ty+136,95,34,"Stop","emoteStopId",stopEmoteId,"soft",20,
-            "Stop the emote and reload your normal idle")
+            "Stop the current emote")
         UI.button(x+248,ty+136,120,34,"Inspect rig","emoteInspect",
             inspectStanceEmotes,"soft",20,
             "Read-only check of Animate emote folders and supported methods")
-        txt("TEST STATUS",x+18,ty+186,FS-3,TH.sub,15,false,true)
-        local reported=UI.emoteTestResult
-        if UI.emoteEngine and type(UI.emoteEngine.Status)=="function" then
-            local ok,info=pcall(UI.emoteEngine.Status)
-            if ok and type(info)=="table" and info.lastAssetId then
-                if info.active then
-                    reported="Track requested: "..tostring(info.lastAssetId).." (visual playback unverified)"
-                elseif info.detail then
-                    reported=tostring(info.detail)
-                end
-            end
-        end
+        txt("STATUS",x+18,ty+186,FS-3,TH.sub,15,false,true)
         txt(fit(reported,w-175,FS-2),x+110,ty+186,FS-2,TH.text,15)
         UI.reg(x+104,ty+171,w-122,28,"emoteTestStatus",nil,reported)
-        txt("If this is an emote catalog item ID, we may need its underlying clip ID.",
+        txt("Use a clip ID from Catalog. Only local playback can be verified here.",
             x+3,ty+241,FS-2,TH.mute,15)
         return
     end
@@ -1829,7 +1824,7 @@ UI.renderEmotes = function(x,y,w,h)
             txt(fit(emote[3],cellW-164,FS-3),rx+12,ry+38,FS-3,TH.mute,15)
             local name=emote[1]
             UI.button(rx+cellW-132,ry+10,53,31,"Play","emotePlay"..name,function()
-                playStanceEmote(name)
+                requestEmote(name)
             end,"primary",20,"Try Roblox native emote; optional chat fallback")
             UI.button(rx+cellW-75,ry+10,42,31,"/e","emoteCopy"..name,function()
                 copyEmoteCommand(name)
@@ -1858,7 +1853,7 @@ local PAGE_SUB = {
     Favorites = "Your saved packs, one click away.",
     MixMatch = "Mix and match animations for each movement state.",
     Presets = "Save a mix and switch back to it any time.",
-    Emotes = "Test asset-ID playback or use standard /e commands.",
+    Emotes = "Play an animation clip or use standard /e commands.",
     Controls = "Hotkeys, the swap wheel and respawn behavior.",
     Appearance = "Theme, text size and layout.",
 }
@@ -2340,9 +2335,22 @@ function UI.wheelClose(apply)
     UI.syncInput(true)
     if apply and sel and sel.item and sel.item.fn then pcall(sel.item.fn) end
 end
+local emoteMoveKeys = {0x57,0x41,0x53,0x44,0x25,0x26,0x27,0x28,0x20}
 function UI.processHotkeys()
     local active = UI.rbxActive()
     local live = active and UI.focus == nil and UI.binding == nil and tick() >= UI.bindGuard
+    -- Hovering the overlay can swallow movement before the Humanoid sees it.
+    if live and inputBlocked and not wheel.open and UI.emoteEngine and type(iskeypressed)=="function" then
+        local status = UI.emoteEngine.Status()
+        if status.active and status.phase ~= "stopping" then
+            for _, key in ipairs(emoteMoveKeys) do
+                if iskeypressed(key) then
+                    UI.emoteEngine.Stop()
+                    break
+                end
+            end
+        end
+    end
     local wvk = State.binds.wheel or 0
     if wvk ~= 0 then
         local down = active and iskeypressed(wvk) or false
@@ -2684,8 +2692,8 @@ _G.StanceUnload = function()
     UI.wheelOpen = false
     UI.casSet(false)
     _G.StanceDevStats = nil
+    if UI.emoteEngine then pcall(UI.emoteEngine.Unload) end
     if type(_G.StanceEngineUnload) == "function" then pcall(_G.StanceEngineUnload) end
-    if type(_G.StanceEmoteEngineUnload) == "function" then pcall(_G.StanceEmoteEngineUnload) end
 end
 function Scheduler.tick(name)
     if not alive then return end
