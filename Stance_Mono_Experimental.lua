@@ -515,39 +515,62 @@ else
     catalogError = "Animation catalog unavailable; place MarketplaceResolved.json in SpooferConfig"
 end
 if type(_G.StanceEngineUnload) == "function" then pcall(_G.StanceEngineUnload) end
-if type(httpget) == "function" and type(loadstring) == "function" then
-    local ok, reason = pcall(function()
-        local body = httpget(ENGINE_URL)
-        assert(type(body) == "string" and #body > 1000, "Engine download failed")
-        loadstring(body)()
-        engine = _G.StanceAnimationEngine
-        assert(type(engine) == "table" and type(engine.ApplyRows) == "function", "Engine failed to initialize")
-    end)
-    if not ok then engineError = tostring(reason) end
-else
-    engineError = "Matcha HTTP/loadstring is unavailable"
-end
-if engine and type(engine.SetAutoReapply)=="function" then
-    pcall(engine.SetAutoReapply,State.autoReapply)
-end
 do
-local EMOTE_ENGINE_URL = "https://raw.githubusercontent.com/ThisIsFair/Animation-Market/Dev/Stance_Emote_Engine.lua?v=owned-track-2"
-UI.emoteEngine,UI.emoteEngineError=nil,nil
-if type(httpget)=="function" and type(loadstring)=="function" then
-    local ok,err=pcall(function()
-        local src=httpget(EMOTE_ENGINE_URL)
-        assert(type(src)=="string" and src:find("owned-track-2",1,true),"Outdated emote player download")
-        local previous=_G.StanceEmoteEngine
-        loadstring(src)()
-        local loaded=_G.StanceEmoteEngine
-        assert(loaded~=previous and type(loaded)=="table" and loaded.Version=="owned-track-2"
-            and type(loaded.PlayId)=="function","Emote player did not initialize")
-        UI.emoteEngine=loaded
-    end)
-    if not ok then UI.emoteEngineError=tostring(err) end
-else
-    UI.emoteEngineError="Matcha HTTP/loadstring is unavailable"
-end
+    -- Matcha returns HTTP error pages as strings. A loadstring syntax error
+    -- prints on invocation even inside pcall, so reject bad responses first.
+    local function download(url, name, valid)
+        local issue
+        for attempt = 1, 2 do
+            local ok, body = pcall(httpget, url)
+            if not ok then
+                issue = "HTTP request failed"
+            elseif type(body) ~= "string" or body == "" then
+                issue = "empty response"
+            elseif body:match("^%s*<") then
+                issue = "HTML response"
+            elseif not valid(body) then
+                issue = "unexpected or incomplete source (" .. #body .. " bytes)"
+            else
+                return body
+            end
+            warn("[Stance] " .. name .. " - " .. issue .. " (attempt " .. attempt .. "/2)")
+            if attempt == 1 then task.wait(0.4) end
+        end
+        return nil, name .. " - " .. issue
+    end
+
+    local function loadModule(url, name, valid, key, method)
+        if type(httpget) ~= "function" or type(loadstring) ~= "function" then
+            return nil, "Matcha HTTP/loadstring unavailable"
+        end
+        local body, issue = download(url, name, valid)
+        if not body then return nil, issue end
+        local previous = _G[key]
+        local ok, reason = pcall(function() loadstring(body, name)() end)
+        if not ok then return nil, name .. " - " .. tostring(reason) end
+        local loaded = _G[key]
+        if loaded == previous or type(loaded) ~= "table" or type(loaded[method]) ~= "function" then
+            return nil, name .. " did not initialize"
+        end
+        return loaded
+    end
+
+    engine, engineError = loadModule(ENGINE_URL, "Stance_Animation_Engine.lua", function(body)
+        return body:match("^%s*local STANCE_RELEASE%s*=")
+            and body:find("_G.StanceAnimationEngine = StanceEngine", 1, true)
+            and body:match("end%s*$")
+    end, "StanceAnimationEngine", "ApplyRows")
+    if engine and type(engine.SetAutoReapply) == "function" then
+        pcall(engine.SetAutoReapply, State.autoReapply)
+    end
+    local url = "https://raw.githubusercontent.com/ThisIsFair/Animation-Market/Dev/Stance_Emote_Engine.lua?v=owned-track-2"
+    UI.emoteEngine, UI.emoteEngineError = loadModule(url, "Stance_Emote_Engine.lua", function(body)
+        return body:match("^%s*%-%-") and body:find("owned-track-2", 1, true)
+            and body:match("return Emotes%s*$")
+    end, "StanceEmoteEngine", "PlayId")
+    if UI.emoteEngine and UI.emoteEngine.Version ~= "owned-track-2" then
+        UI.emoteEngine, UI.emoteEngineError = nil, "Outdated emote player"
+    end
 end
 local PlaybackHealth = {report=nil,nextAt=0,rig="Loading",lastWarnChar=nil}
 function UI.refreshPlaybackHealth(force)
@@ -687,7 +710,7 @@ function UI.applySnap(snap)
         ok, err = pcall(UI.applyToGame, "pack", p)
         if ok then State.equipped = p.id; State.appliedMix = nil end
     end
-    if not ok then UI.toast("Could not apply: " .. tostring(err), "bad"); return false end
+    if not ok then UI.toast(engineError or ("Could not apply: " .. tostring(err)), "bad"); return false end
     markDirty()
     return true
 end
@@ -696,7 +719,7 @@ function UI.equipPack(p)
     UI.busyUntil = tick() + 0.35
     local before = UI.currentSnap()
     local ok, err = pcall(UI.applyToGame, "pack", p)
-    if not ok then UI.toast("Could not apply: " .. tostring(err), "bad"); return false end
+    if not ok then UI.toast(engineError or ("Could not apply: " .. tostring(err)), "bad"); return false end
     State.equipped = p.id
     State.appliedMix = nil
     if not UI.sameSnap(before, UI.currentSnap()) then State.undo = before end
@@ -719,7 +742,7 @@ function UI.applyMix()
     UI.busyUntil = tick() + 0.35
     local before = UI.currentSnap()
     local ok, err = pcall(UI.applyToGame, "mix", State.mix)
-    if not ok then UI.toast("Could not apply: " .. tostring(err), "bad"); return false end
+    if not ok then UI.toast(engineError or ("Could not apply: " .. tostring(err)), "bad"); return false end
     State.equipped = "mix"
     State.appliedMix = UI.copySlots(State.mix)
     if not UI.sameSnap(before, UI.currentSnap()) then State.undo = before end

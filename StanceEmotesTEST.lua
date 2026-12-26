@@ -16,8 +16,10 @@ if not engine() then
     local url = "https://raw.githubusercontent.com/ThisIsFair/Animation-Market/Dev/Stance_Emote_Engine.lua?v=owned-track-2"
     local ok, problem = pcall(function()
         local source = httpget(url)
-        assert(type(source) == "string" and source:find("owned-track-2", 1, true), "Download failed")
-        loadstring(source)()
+        assert(type(source) == "string" and source:match("^%s*%-%-")
+            and source:find("owned-track-2", 1, true) and source:match("return Emotes%s*$"),
+            "Stance_Emote_Engine.lua did not return the expected Lua source")
+        loadstring(source, "Stance_Emote_Engine.lua")()
         owned = engine()
         assert(owned, "Emote player failed to initialize")
     end)
