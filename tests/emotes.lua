@@ -39,7 +39,9 @@ local function load(_, clip)
     function track:Stop(fade)
         assert(fade > 0)
         self.stops = self.stops + 1
+        self.stopFade = fade
         if self.broken then error("temporary failure") end
+        if self.reject then return false end
         if not self.ignore then self.IsPlaying = false end
     end
     tracks[#tracks+1] = track
@@ -47,8 +49,9 @@ local function load(_, clip)
 end
 local player = {}
 local function spawnRig()
-    local char = {UpperTorso={}, LowerTorso={}}
-    char.HumanoidRootPart = {Parent=char, AssemblyLinearVelocity={X=0,Y=0,Z=0}}
+    local char = {Parent={}, UpperTorso={}, LowerTorso={Position={Y=3}},
+        LeftFoot={Position={Y=0.5}, Size={Y=1}}, RightFoot={Position={Y=0.5}, Size={Y=1}}}
+    char.HumanoidRootPart = {Parent=char, Position={Y=3}, Size={Y=2}, AssemblyLinearVelocity={X=0,Y=0,Z=0}}
     local hum = {Parent=char, Health=100, MoveDirection={Magnitude=0}}
     local animator = {Parent=hum, LoadAnimation=load}
     function char:FindFirstChild(name) return self[name] end
@@ -59,7 +62,7 @@ local function spawnRig()
     return char, hum, animator
 end
 game = {GetService=function() return {LocalPlayer=player} end}
-Enum = {AnimationPriority={Action=2}}
+Enum = {AnimationPriority={Action=2}, Material={Air="Air"}}
 local char, hum, animator = spawnRig()
 local e = dofile("Stance_Emote_Engine.lua")
 local function play(id)
@@ -134,7 +137,7 @@ assert(e.Stop() and e.Stop())
 idle()
 assert(second.stops==1)
 
-for _, mode in ipairs({"walk","jump","velocity","death","end","respawn"}) do
+for _, mode in ipairs({"walk","jump","velocity","death","end","respawn","airborne","seat"}) do
     local t = play()
     advance(0.1)
     if mode=="walk" then hum.MoveDirection.Magnitude=1
@@ -142,9 +145,11 @@ for _, mode in ipairs({"walk","jump","velocity","death","end","respawn"}) do
     elseif mode=="velocity" then char.HumanoidRootPart.AssemblyLinearVelocity.X=4
     elseif mode=="death" then hum.Health=0
     elseif mode=="end" then t.IsPlaying=false
-    elseif mode=="respawn" then spawnRig() end
+    elseif mode=="respawn" then spawnRig()
+    elseif mode=="airborne" then hum.FloorMaterial=Enum.Material.Air
+    elseif mode=="seat" then hum.Sit=true end
     idle()
-    assert(t.destroyed and not t.IsPlaying and t.stops==(mode=="end" and 0 or 1), mode)
+    assert(t.destroyed and not t.IsPlaying and t.stops==1, mode)
     char, hum, animator = spawnRig()
 end
 
@@ -168,6 +173,36 @@ for _, event in ipairs({"Running", "Jumping"}) do
     idle()
 end
 
+for _, part in ipairs({"HumanoidRootPart", "LowerTorso"}) do
+    local t = play()
+    local position = char[part].Position
+    position.Y = 2.5
+    advance(0.08)
+    assert(t.IsPlaying, "ordinary pose change should play")
+    local dippedY = part=="HumanoidRootPart" and 1.8 or -0.5
+    position.Y = dippedY
+    idle()
+    assert(t.stops==1 and t.destroyed and position.Y==dippedY, "ground guard must only stop the emote")
+    assert(e.Status().detail:find("dipped",1,true))
+    position.Y = 3
+end
+
+local moveChanged, disconnected
+function hum:GetPropertyChangedSignal(property)
+    assert(property=="MoveDirection")
+    return {Connect=function(_, fn)
+        moveChanged = fn
+        return {Disconnect=function() disconnected=true end}
+    end}
+end
+local tapped = play()
+hum.MoveDirection.Magnitude=1
+moveChanged()
+hum.MoveDirection.Magnitude=0
+assert(not tapped.IsPlaying and tapped.stopFade==0.05 and disconnected)
+hum.GetPropertyChangedSignal=nil
+idle()
+
 for _, fault in ipairs({"ignore","broken"}) do
     local t = play()
     t[fault] = true
@@ -178,6 +213,40 @@ for _, fault in ipairs({"ignore","broken"}) do
     idle()
     assert(t.destroyed and not t.IsPlaying)
 end
+
+-- Local playback can already look stopped when the runtime rejects Stop.
+-- Keep the owned handle across a character swap until a Stop is accepted.
+local rejected = play()
+rejected.IsPlaying, rejected.reject = false, true
+assert(not e.Stop() and e.Status().phase=="stopping")
+char, hum, animator = spawnRig()
+advance(0.2)
+assert(e.Status().active and not rejected.destroyed and rejected.stops>1)
+rejected.reject = false
+advance(0.7)
+idle()
+assert(rejected.destroyed)
+
+-- A yielding Play can start after the movement request. Stop must be sent
+-- after Play completes and the next emote must wait for that result.
+animator.LoadAnimation = function(a, clip)
+    local track = load(a, clip)
+    function track:Play()
+        task.wait(0.2)
+        assert(not self.destroyed and self.stops==0)
+        self.IsPlaying = true
+    end
+    return track
+end
+task.spawn(function() assert(not e.PlayId("222222")) end)
+local pendingPlay = tracks[#tracks]
+hum.MoveDirection.Magnitude=1
+advance(0.08)
+hum.MoveDirection.Magnitude=0
+assert(e.Status().phase=="stopping" and not e.PlayId("333333"))
+idle()
+assert(pendingPlay.destroyed and pendingPlay.stops==1 and not pendingPlay.IsPlaying)
+animator.LoadAnimation = load
 
 local failed = play()
 failed.Length = 0

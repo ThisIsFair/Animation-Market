@@ -9,15 +9,15 @@ if previous and previous.Unload then
 end
 local function engine()
     local e = _G.StanceEmoteEngine
-    if e and e.Version == "track-5" then return e end
+    if e and e.Version == "track-6" then return e end
 end
 local owned
 if not engine() then
-    local url = "https://raw.githubusercontent.com/ThisIsFair/Animation-Market/Dev/Stance_Emote_Engine.lua?v=track-5"
+    local url = "https://raw.githubusercontent.com/ThisIsFair/Animation-Market/Dev/Stance_Emote_Engine.lua?v=track-6"
     local ok, problem = pcall(function()
         local source = httpget(url)
         assert(type(source) == "string" and source:match("^%s*%-%-") and not source:find("\n%s*<")
-            and source:find("track-5", 1, true) and source:match("return Emotes%s*$"),
+            and source:find("track-6", 1, true) and source:match("return Emotes%s*$"),
             "Stance_Emote_Engine.lua did not return the expected Lua source")
         local before = engine()
         loadstring(source, "Stance_Emote_Engine.lua")()
@@ -27,7 +27,7 @@ if not engine() then
     if not ok then warn(tostring(problem)) return end
 end
 
-local P = {Version="track-5"}
+local P = {Version="track-6"}
 function P.Play(id)
     local e = engine()
     if not e then return false, "Player unloaded" end

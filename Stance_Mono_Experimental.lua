@@ -6,11 +6,23 @@ local LocalPlayer = Players.LocalPlayer
 -- finish before the previous UI can tear that engine down.
 do
     local previous = _G.StanceEmotesTEST
-    if type(previous) == "table" and previous.Version ~= "track-5" then
+    if type(previous) == "table" and previous.Version ~= "track-6" then
         local ok, released, reason = pcall(previous.Unload)
         if not ok or released ~= true then
             local message = "Reload paused. Previous emote cleanup failed: "
                 .. tostring(ok and reason or released)
+            _G.StanceDevLoaderStatus = message
+            warn(message)
+            return
+        end
+    end
+end
+do
+    local previous = _G.StanceEmoteEngine
+    if type(previous) == "table" and type(previous.Stop) == "function" then
+        local ok, stopped, reason = pcall(previous.Stop)
+        if not ok or stopped ~= true then
+            local message = "Reload paused. Previous emote is still stopping: "..tostring(ok and reason or stopped)
             _G.StanceDevLoaderStatus = message
             warn(message)
             return
@@ -554,18 +566,18 @@ if engine and type(engine.SetAutoReapply)=="function" then
     pcall(engine.SetAutoReapply,State.autoReapply)
 end
 do
-local EMOTE_ENGINE_URL = "https://raw.githubusercontent.com/ThisIsFair/Animation-Market/Dev/Stance_Emote_Engine.lua?v=track-5"
+local EMOTE_ENGINE_URL = "https://raw.githubusercontent.com/ThisIsFair/Animation-Market/Dev/Stance_Emote_Engine.lua?v=track-6"
 UI.emoteEngine,UI.emoteEngineError=nil,nil
 if type(httpget)=="function" and type(loadstring)=="function" then
     local ok,err=pcall(function()
         local src=httpget(EMOTE_ENGINE_URL)
-        assert(type(src)=="string" and src:match("^%s*%-%-") and src:find("track-5",1,true)
+        assert(type(src)=="string" and src:match("^%s*%-%-") and src:find("track-6",1,true)
             and src:match("return Emotes%s*$"), "Emote adapter missing or outdated")
         -- Matcha drops chunk returns. Require a fresh registration, including on reload.
         local previous=_G.StanceEmoteEngine
         loadstring(src, "Stance_Emote_Engine.lua")()
         local adapter=_G.StanceEmoteEngine
-        assert(type(adapter)=="table" and adapter~=previous and adapter.Version=="track-5"
+        assert(type(adapter)=="table" and adapter~=previous and adapter.Version=="track-6"
             and type(adapter.PlayId)=="function" and type(adapter.Stop)=="function"
             and type(adapter.Status)=="function" and type(adapter.CanPlay)=="function",
             "Emote adapter did not initialize or the previous track is still stopping")

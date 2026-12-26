@@ -39,8 +39,13 @@ for _, failure in ipairs({function() return false, "busy" end, function() error(
     assert(_G.StanceDevLoaderStatus == warning)
 end
 _G.StanceEmotesTEST.Unload=function() _G.StanceEmotesTEST=nil return true end
+_G.StanceEmoteEngine = {Stop=function() return false, "Wait for Play to finish" end}
+wrapper()
+assert(unloads==0 and warning:find("still stopping") and _G.StanceDevLoaderStatus==warning)
+_G.StanceEmoteEngine.Stop=function() return true end
 wrapper()
 assert(unloads==1 and _G.StanceDevLoaderStatus=="Stance Dev launched")
+_G.StanceEmoteEngine=nil
 _G.StanceUnload=nil
 loadstring=oldLoader
 print("Legacy cleanup order and reload recovery passed")
@@ -50,7 +55,7 @@ loader()
 local first = assert(UI.emoteEngine)
 assert(first == _G.StanceEmoteEngine and not first.CanPlay())
 for _, invalid in ipairs({"<html>not found</html>", "-- cached\nreturn Emotes",
-                          "-- track-5\ninvalid syntax\nreturn Emotes"}) do
+                          "-- track-6\ninvalid syntax\nreturn Emotes"}) do
     body = invalid
     loader()
     assert(not UI.emoteEngine and UI.emoteEngineError and _G.StanceEmoteEngine == first)

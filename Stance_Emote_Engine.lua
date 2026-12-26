@@ -1,10 +1,11 @@
 -- One private track on the character's existing Animator. Roblox handles
 -- replication when the Animator was created on the server and the clip is allowed.
 local player = game:GetService("Players").LocalPlayer
-local Emotes = {Version = "track-5"}
+local Emotes = {Version = "track-6"}
 local current, closed, nativeBusy = nil, false, false
 local lastId, lastName, lastError, detail
 local FADE, LOAD_TIMEOUT, MAX_DURATION = 0.12, 8, 35
+local MOVEMENT_FADE, POLL_INTERVAL = 0.05, 0.04
 local standard = {
     wave="507770239", point="507770453", cheer="507770818", laugh="507770677",
     dance="507771019", dance2="507776043", dance3="507777268",
@@ -24,7 +25,8 @@ end
 local function rig()
     local char = player and player.Character
     if not char then return nil, "Waiting for character" end
-    if not char:FindFirstChild("UpperTorso") or not char:FindFirstChild("LowerTorso") then
+    local torso = char:FindFirstChild("LowerTorso")
+    if not char:FindFirstChild("UpperTorso") or not torso then
         return nil, "Requires a loaded R15 character"
     end
     local hum = childOfClass(char, "Humanoid")
@@ -32,7 +34,7 @@ local function rig()
     if not hum or not root or hum.Health <= 0 then return nil, "Waiting for a live character" end
     local animator = childOfClass(hum, "Animator")
     if not animator then return nil, "Waiting for the character's Animator" end
-    return {char=char, hum=hum, root=root, animator=animator}
+    return {char=char, hum=hum, root=root, torso=torso, animator=animator}
 end
 
 local function interrupted(s)
@@ -43,8 +45,44 @@ local function interrupted(s)
     if ok and moving then return "Movement" end
     local jumping, jump = pcall(function() return s.hum.Jump end)
     if jumping and jump then return "Jump" end
-    local readable, v = pcall(function() return s.root.AssemblyLinearVelocity end)
-    if readable and v and (v.X*v.X + v.Z*v.Z > 4 or math.abs(v.Y) > 5) then return "Movement" end
+    local seated, sit = pcall(function() return s.hum.Sit end)
+    if seated and sit then return "Seated" end
+    local readableFloor, inAir = pcall(function()
+        local air = Enum.Material.Air
+        return air ~= nil and s.hum.FloorMaterial == air
+    end)
+    if readableFloor and inAir then return "Airborne" end
+    local readable, fast = pcall(function()
+        local v = s.root.AssemblyLinearVelocity
+        return v.X*v.X + v.Z*v.Z > 4 or math.abs(v.Y) > 5
+    end)
+    if readable and fast then return "Movement" end
+end
+
+-- Estimate the standing floor from the rig before the emote moves its joints.
+-- The torso check is relative to the root, so moving the whole rig does not
+-- turn an otherwise safe torso pose into an apparent downward animation.
+local function sampleStandingPose(s)
+    local ok, y, height = pcall(function() return s.root.Position.Y, s.root.Size.Y end)
+    if not ok or type(y) ~= "number" or type(height) ~= "number" or height <= 0 then return end
+    s.standingY, s.rootHeight = y, height
+    local measured, floor, torsoY = pcall(function()
+        local left = s.char:FindFirstChild("LeftFoot")
+        local right = s.char:FindFirstChild("RightFoot")
+        local floorY = math.min(left.Position.Y-left.Size.Y/2, right.Position.Y-right.Size.Y/2)
+        return floorY, s.torso.Position.Y
+    end)
+    if measured and torsoY > floor then s.floorOffset = floor-y end
+end
+
+local function sinking(s)
+    if not s.standingY then return false end
+    local ok, below = pcall(function()
+        local y = s.root.Position.Y
+        if y < s.standingY-s.rootHeight/2 then return true end
+        return s.floorOffset ~= nil and s.torso.Position.Y-y < s.floorOffset-s.rootHeight*0.15
+    end)
+    return ok and below
 end
 
 local function destroy(obj)
@@ -67,7 +105,7 @@ local function finish(s, message, failed)
     -- Let Roblox blend the pose back to the normal character animations.
     if track and s.started then
         task.spawn(function()
-            task.wait(FADE + 0.05)
+            task.wait((s.stopFade or FADE) + 0.05)
             destroy(track)
             destroy(copy)
         end)
@@ -84,9 +122,10 @@ end
 
 -- A failed Stop must retain the handle. Refuse overlapping playback and let
 -- both the monitor and the Stop button retry the same track.
-local function stop(s, reason)
+local function stop(s, reason, fade)
     if current ~= s then return true, "Already stopped" end
     s.reason = s.reason or reason
+    s.stopFade = s.stopFade or fade or FADE
     if s.loading and not s.started then
         -- LoadAnimation may return after Stop, a respawn or even a reload.
         -- The returning coroutine disposes of its own result without playing it.
@@ -94,23 +133,28 @@ local function stop(s, reason)
         finish(s, s.reason, s.failed)
         return true, detail
     end
+    if s.inPlay then
+        detail = "Stopping "..s.name.." after Play returns"
+        return false, detail
+    end
     if s.inStop then return false, "Stop in progress" end
     s.inStop = true
-    pcall(function() s.track:Stop(FADE) end)
+    local ok, result = pcall(function() return s.track:Stop(s.stopFade) end)
     s.inStop = false
     if current ~= s then return true, "Already stopped" end
-    if playing(s.track) == false then
+    s.stopAccepted = s.stopAccepted or (ok and result ~= false)
+    if s.stopAccepted and playing(s.track) == false then
         finish(s, s.reason, s.failed)
         return true, detail
     end
     local readable, removed = pcall(function()
-        return player.Character ~= s.char or s.animator.Parent ~= s.hum or s.hum.Parent ~= s.char
+        return s.char.Parent == nil or s.animator.Parent ~= s.hum or s.hum.Parent ~= s.char
     end)
     if readable and removed then
         finish(s, "Previous character removed")
         return true, detail
     end
-    s.retryDelay = math.min((s.retryDelay or 0.2) * 2, 2)
+    s.retryDelay = math.min((s.retryDelay or 0.05) * 2, 2)
     s.retryAt = tick() + s.retryDelay
     detail = "Stop unconfirmed. Retrying before another emote can play."
     return fail(detail)
@@ -125,31 +169,40 @@ end
 -- signals still use MoveDirection, Jump and root velocity in interrupted().
 local function watchMovement(s)
     s.connections = {}
-    local function watch(event, reason, triggered)
+    local function watch(signal, reason, triggered)
         pcall(function()
-            local connection = s.hum[event]:Connect(function(value)
-                if current == s and not s.reason and triggered(value) then stop(s, reason) end
+            local connection = signal():Connect(function(value)
+                if current == s and not s.reason and triggered(value) then stop(s, reason, MOVEMENT_FADE) end
             end)
             s.connections[#s.connections+1] = connection
         end)
     end
-    watch("Running", "Movement", function(speed) return type(speed) == "number" and speed > 0.5 end)
-    watch("Jumping", "Jump", function(active) return active == true end)
-    watch("Died", "Character died", function() return true end)
+    watch(function() return s.hum.Running end, "Movement",
+        function(speed) return type(speed) == "number" and speed > 0.5 end)
+    watch(function() return s.hum.Jumping end, "Jump", function(active) return active == true end)
+    watch(function() return s.hum.Died end, "Character died", function() return true end)
+    watch(function() return s.hum:GetPropertyChangedSignal("MoveDirection") end, "Movement", function()
+        local ok, moving = pcall(function() return s.hum.MoveDirection.Magnitude > 0.09 end)
+        return ok and moving
+    end)
 end
 
 local function update(s)
     if s.reason then
-        if s.inStop then return end
-        if playing(s.track) == false then
+        if s.inPlay or s.inStop then return end
+        if s.stopAccepted and playing(s.track) == false then
             finish(s, s.reason, s.failed)
-        elseif tick() >= s.retryAt then
+        elseif s.retryAt and tick() >= s.retryAt then
             stop(s, s.reason)
         end
         return
     end
     local reason = interrupted(s)
-    if reason then stop(s, reason) return end
+    if reason then stop(s, reason, MOVEMENT_FADE) return end
+    if s.started and sinking(s) then
+        stop(s, "Emote stopped because the character dipped below its standing pose", MOVEMENT_FADE)
+        return
+    end
     local elapsed = tick() - s.start
     if s.loading then
         if elapsed >= LOAD_TIMEOUT then
@@ -170,7 +223,7 @@ local function update(s)
             detail = "Playing "..s.name
         end
     elseif not active and s.observed then
-        finish(s, "Finished "..s.name)
+        stop(s, "Finished "..s.name)
     elseif elapsed >= LOAD_TIMEOUT then
         s.failed = true
         stop(s, "Clip failed to load. Check the ID and experience permissions.")
@@ -179,7 +232,7 @@ end
 
 local function monitor(s)
     while current == s do
-        task.wait(0.06)
+        task.wait(POLL_INTERVAL)
         if current ~= s then return end
         local ok, err = pcall(update, s)
         if not ok and current == s then
@@ -284,10 +337,16 @@ local function prepare(s)
     if Enum and Enum.AnimationPriority then track.Priority = Enum.AnimationPriority.Action end
     -- Leave loop behavior at the asset default on both clients. Local
     -- Looped overrides need not replicate. Always stop long-running clips.
+    sampleStandingPose(s)
     reason = interrupted(s)
     if reason or s.cancelled then return false, reason or "Cancelled" end
-    s.started = true
-    if track:Play(FADE) == false then return false, "Animation play rejected" end
+    -- A runtime call can yield. Keep the track until Play returns, then send
+    -- any queued Stop so it cannot race ahead of a late Play on the same track.
+    s.started, s.inPlay = true, true
+    local played, result = pcall(function() return track:Play(FADE) end)
+    s.inPlay = false
+    if not played then return false, tostring(result) end
+    if result == false then return false, "Animation play rejected" end
     return true
 end
 
@@ -327,6 +386,10 @@ local function play(id, name)
     if current ~= s then
         finish(s, "Cancelled")
         return false, s.reason or "Cancelled"
+    end
+    if s.reason then
+        stop(s, s.reason)
+        return false, s.reason
     end
     if not ok or not ready then
         local message = tostring(ok and problem or ready)
