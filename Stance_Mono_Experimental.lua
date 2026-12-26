@@ -1,4 +1,5 @@
 local Players     = game:GetService("Players")
+print("[Stance Dev] UI started")
 local RunService  = game:GetService("RunService")
 local HttpService = game:GetService("HttpService")
 local LocalPlayer = Players.LocalPlayer
@@ -526,7 +527,7 @@ do
                 issue = "HTTP request failed"
             elseif type(body) ~= "string" or body == "" then
                 issue = "empty response"
-            elseif body:match("^%s*<") then
+            elseif body:match("^%s*<") or body:find("\n%s*<") then
                 issue = "HTML response"
             elseif not valid(body) then
                 issue = "unexpected or incomplete source (" .. #body .. " bytes)"
@@ -563,12 +564,12 @@ do
     if engine and type(engine.SetAutoReapply) == "function" then
         pcall(engine.SetAutoReapply, State.autoReapply)
     end
-    local url = "https://raw.githubusercontent.com/ThisIsFair/Animation-Market/Dev/Stance_Emote_Engine.lua?v=owned-track-3"
+    local url = "https://raw.githubusercontent.com/ThisIsFair/Animation-Market/Dev/Stance_Emote_Engine.lua?v=owned-track-4"
     UI.emoteEngine, UI.emoteEngineError = loadModule(url, "Stance_Emote_Engine.lua", function(body)
-        return body:match("^%s*%-%-") and body:find("owned-track-3", 1, true)
+        return body:match("^%s*%-%-") and body:find("owned-track-4", 1, true)
             and body:match("return Emotes%s*$")
     end, "StanceEmoteEngine", "PlayId")
-    if UI.emoteEngine and UI.emoteEngine.Version ~= "owned-track-3" then
+    if UI.emoteEngine and UI.emoteEngine.Version ~= "owned-track-4" then
         UI.emoteEngine, UI.emoteEngineError = nil, "Outdated emote player"
     end
 end
@@ -1724,8 +1725,18 @@ local function inspectStanceEmotes()
 end
 UI.renderEmotes = function(x,y,w,h)
     local info=UI.emoteEngine and UI.emoteEngine.Status() or {}
-    local reported=UI.emoteEngineError or info.lastError or info.detail or UI.emoteTestResult
-    UI.button(x,y,72,30,"Stop","emoteStopId",stopEmoteId,"danger",20,"Stop the current emote")
+    if UI.emoteEngine and UI.emoteEngine.CanPlay and tick()>=(UI.nextEmoteCheck or 0) then
+        UI.nextEmoteCheck=tick()+1
+        local ok,ready,why=pcall(UI.emoteEngine.CanPlay)
+        UI.emoteBlocked=not ok and "Rig unavailable" or (not ready and why or nil)
+    end
+    local blocked=UI.emoteEngineError or UI.emoteBlocked
+    local reported=blocked or info.lastError or info.detail or UI.emoteTestResult
+    if blocked and not info.active then
+        txt("View only",x+2,y+16,FS-2,TH.warn,15)
+    else
+        UI.button(x,y,72,30,"Stop","emoteStopId",stopEmoteId,"danger",20,"Stop the current emote")
+    end
     txt(fit(reported,w-394,FS-2),x+83,y+16,FS-2,TH.sub,15)
     UI.reg(x+80,y,w-386,30,"emoteStatus",nil,reported)
     UI.segmented(x+w-300,y,300,30,{{"catalog","Catalog"},{"test","Clip ID"},{"standard","Standard"}},
@@ -1766,6 +1777,7 @@ UI.renderEmotes = function(x,y,w,h)
             local function playOrStop()
                 if selected then stopEmoteId() return end
                 UI.emoteTestId=record.clip
+                if blocked then UI.emoteView="test" UI.emoteReport=nil UI.blur() return end
                 requestEmote()
             end
             UI.card(x,ry,w,rowH,16,10,selected and "sel" or (UI.hit(x,ry,w,rowH) and "hov" or nil))
@@ -1780,7 +1792,7 @@ UI.renderEmotes = function(x,y,w,h)
             end,"ghost",20,"Copy "..record.clip,FS-2)
             UI.button(x+w-162,cy-14,66,28,saved and "Saved" or "Save","catalogSave"..record.id,
                 function() toggleEmoteFavorite(record.id) end,saved and "accent" or "soft",20)
-            UI.button(x+w-90,cy-14,80,28,selected and "Stop" or "Play","catalogUse"..record.id,
+            UI.button(x+w-90,cy-14,80,28,selected and "Stop" or blocked and "Details" or "Play","catalogUse"..record.id,
                 playOrStop,selected and "danger" or "primary",20)
         end
         UI.footer(x,y+h-28,w,"catalogEmotePage",pages,#found,#found>0 and first or 0,last,"catalog",true)
@@ -1789,15 +1801,15 @@ UI.renderEmotes = function(x,y,w,h)
     if UI.emoteView=="test" then
         local ty=y+46
         UI.card(x,ty,w,215,22,12)
-        txt("Play an animation clip",x+18,ty+28,FS+2,TH.text,15,false,true)
-        txt("Use an allowed R15 clip. Move or jump to cancel.",
+        txt(blocked and "Clip details" or "Play an animation clip",x+18,ty+28,FS+2,TH.text,15,false,true)
+        txt(blocked and "Playback unavailable. Standard has /e commands to copy." or "Use an allowed R15 clip. Move or jump to cancel.",
             x+18,ty+50,FS-3,TH.mute,15)
         txt("ANIMATION ASSET ID",x+18,ty+77,FS-3,TH.sub,15)
         UI.input(x+18,ty+89,w-36,34,UI,"emoteTestId","emoteAssetId","85402831040149",20)
-        UI.button(x+18,ty+136,115,34,UI.emoteBusy and "Working..." or "Play",
-            "emotePlayId",not UI.emoteBusy and requestEmote or nil,
-            UI.emoteBusy and "disabled" or "primary",20,
-            "Stand still to play. Move or jump to cancel.")
+        UI.button(x+18,ty+136,115,34,blocked and "Unavailable" or UI.emoteBusy and "Working..." or "Play",
+            "emotePlayId",not blocked and not UI.emoteBusy and requestEmote or nil,
+            (blocked or UI.emoteBusy) and "disabled" or "primary",20,
+            blocked or "Stand still to play. Move or jump to cancel.")
         UI.button(x+144,ty+136,120,34,"Inspect rig","emoteInspect",
             inspectStanceEmotes,"soft",20,"Check Animator and Animation support")
         reported=UI.emoteReport or reported
@@ -1808,7 +1820,7 @@ UI.renderEmotes = function(x,y,w,h)
             x+3,ty+241,FS-3,TH.mute,15)
         return
     end
-    txt("Play a standard emote or copy its /e command",x+2,y+55,FS-2,TH.sub,14)
+    txt(blocked and "Copy a command and paste it into Roblox chat" or "Play a standard emote or copy its /e command",x+2,y+55,FS-2,TH.sub,14)
     UI.input(x,y+78,w-180,30,UI,"emoteSearch","emoteSearchBox","Search emotes",20)
     UI.segmented(x+w-170,y+78,170,30,{{"all","All"},{"saved","Saved"}},
         UI.emoteFilter,function(v) UI.emoteFilter=v end,20,"emoteFilter")
@@ -1833,10 +1845,13 @@ UI.renderEmotes = function(x,y,w,h)
             txt(fit(emote[2],cellW-164,FS),rx+12,ry+18,FS,TH.text,15,false,true)
             txt(fit(emote[3],cellW-164,FS-3),rx+12,ry+38,FS-3,TH.mute,15)
             local name=emote[1]
-            UI.button(rx+cellW-132,ry+10,53,31,"Play","emotePlay"..name,function()
-                requestEmote(name)
-            end,"primary",20,"Play on the character Animator")
-            UI.button(rx+cellW-75,ry+10,42,31,"/e","emoteCopy"..name,function()
+            if not blocked then
+                UI.button(rx+cellW-132,ry+10,53,31,"Play","emotePlay"..name,function()
+                    requestEmote(name)
+                end,"primary",20,"Play on the character Animator")
+            end
+            local copyWidth=blocked and 99 or 42
+            UI.button(rx+cellW-33-copyWidth,ry+10,copyWidth,31,blocked and "Copy /e" or "/e","emoteCopy"..name,function()
                 copyEmoteCommand(name)
             end,"soft",20,"Copy /e command for Roblox chat")
             UI.button(rx+cellW-29,ry+10,23,31,State.emoteFavorites[name] and "*" or "+",
@@ -1863,7 +1878,7 @@ local PAGE_SUB = {
     Favorites = "Your saved packs, one click away.",
     MixMatch = "Mix and match animations for each movement state.",
     Presets = "Save a mix and switch back to it any time.",
-    Emotes = "Play R15 emotes. Move or jump to stop.",
+    Emotes = "Browse R15 clips and standard emotes.",
     Controls = "Hotkeys, the swap wheel and respawn behavior.",
     Appearance = "Theme, text size and layout.",
 }

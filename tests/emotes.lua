@@ -88,7 +88,11 @@ blocked.Clone = nil
 assert(not e.PlayId("222222"))
 assert(e.Status().lastError:find("Animation:Clone",1,true))
 animator.LoadAnimation = nil
+assert(not e.CanPlay())
+assert(not e.Inspect("222222"))
+local before = #tracks
 assert(not e.PlayId("222222"))
+assert(#tracks == before and not e.Status().active)
 assert(e.Status().lastError:find("LoadAnimation unavailable",1,true))
 animator.LoadAnimation = load
 

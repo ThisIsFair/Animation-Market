@@ -40,12 +40,12 @@ function loadstring(body,name)
         elseif name==animation then
             _G.StanceAnimationEngine={ApplyRows=function() end}
         elseif name==emote then
-            _G.StanceEmoteEngine={PlayId=function() end,Version="owned-track-3"}
+            _G.StanceEmoteEngine={PlayId=function() end,Version="owned-track-4"}
         end
     end
 end
 
-local html="\n<!DOCTYPE html>\n"..string.rep("unavailable ",200).."owned-track-3"
+local html="\n<!DOCTYPE html>\n"..string.rep("unavailable ",200).."owned-track-4"
 reset({[dev]={html},[ui]={false},[animation]={""},[emote]={html}})
 dofile("StanceLoader.lua")
 assert(_G.StanceDevLoaderStatus=="Stance Dev launched")
@@ -53,7 +53,8 @@ assert(engine and UI.emoteEngine)
 for name in pairs(files) do assert(attempts[name]==2 and compiled[name]==1,name) end
 
 for name,source in pairs(files) do
-    for _,bad in ipairs({"",html,"503 Service Unavailable",source:sub(1,math.floor(#source/2))}) do
+    local mixed = source:gsub("\n","\n  <html>\n",1)
+    for _,bad in ipairs({"",html,mixed,"503 Service Unavailable",source:sub(1,math.floor(#source/2))}) do
         reset({[name]={bad,bad}})
         dofile("StanceLoader.lua")
         assert(attempts[name]==2 and not compiled[name],name)

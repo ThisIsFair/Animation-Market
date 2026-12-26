@@ -63,7 +63,7 @@ State={emoteFavorites={}}
 FS,TH,txt,fit,markDirty,alive=14,{},noop,tostring,noop,true
 math.clamp=function(x,a,b) return math.max(a,math.min(x,b)) end
 task={spawn=function(fn) fn() end}
-assert(load(section("local EMOTE_DEFAULTS =", '    if UI.emoteView=="test" then').."end"))()
+assert(load(section("do\nlocal EMOTE_DEFAULTS =", "local PAGES =")))()
 local function render()
     buttons={}
     UI.renderEmotes(0,0,610,400)
@@ -101,3 +101,25 @@ UI.focus=nil
 UI.processHotkeys()
 assert(not selected)
 print("Overlay movement cancellation passed")
+
+-- Missing track APIs should leave search, saving and /e copy accessible.
+UI.emoteEngine.CanPlay=function() return false,"LoadAnimation unavailable" end
+UI.emoteEngine.Command=function(name) return "/e "..name end
+local copied
+function setclipboard(s) copied=s end
+render()
+assert(UI.emoteBlocked and not buttons.emoteStopId)
+buttons.catalogUse20()
+assert(not selected and UI.emoteView=="test")
+render()
+assert(not buttons.emotePlayId and buttons.emoteInspect)
+UI.emoteView,UI.emoteSearch,UI.emoteFilter="standard","","all"
+render()
+assert(not buttons.emotePlaywave)
+buttons.emoteCopywave()
+assert(copied=="/e wave")
+UI.emoteEngine.CanPlay=function() return true end
+function tick() return 3 end
+render()
+assert(not UI.emoteBlocked and buttons.emotePlaywave)
+print("Unsupported runtime and recovery checks passed")

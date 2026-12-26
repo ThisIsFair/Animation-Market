@@ -1,7 +1,7 @@
 -- One private track on the character's existing Animator. Roblox handles
 -- replication when the Animator was created on the server and the clip is allowed.
 local player = game:GetService("Players").LocalPlayer
-local Emotes = {Version = "owned-track-3"}
+local Emotes = {Version = "owned-track-4"}
 local current, closed = nil, false
 local lastId, lastName, lastError, detail
 local FADE, LOAD_TIMEOUT = 0.12, 8
@@ -240,12 +240,7 @@ local function prepare(s)
     local reason = interrupted(s)
     if reason then return false, "Stand still before playing an emote" end
     local clip, why = findClip(s)
-    if not clip then
-        if not hasMethod(s.animator, "LoadAnimation") then
-            return false, "LoadAnimation unavailable. "..why
-        end
-        return false, why
-    end
+    if not clip then return false, why end
     if s.cancelled then return false, "Cancelled" end
     -- Never borrow a track from Animate, even if it uses the same ID.
     local ok, track = pcall(function() return s.animator:LoadAnimation(clip) end)
@@ -265,6 +260,20 @@ local function prepare(s)
     return true
 end
 
+local function playableRig()
+    local s, why = rig()
+    if not s then return nil, why end
+    if not hasMethod(s.animator, "LoadAnimation") then
+        return nil, "LoadAnimation unavailable"
+    end
+    return s
+end
+
+function Emotes.CanPlay()
+    local s, why = playableRig()
+    return s ~= nil, why
+end
+
 local function play(id, name)
     if closed then return fail("Emote player unloaded") end
     if current then
@@ -272,7 +281,7 @@ local function play(id, name)
         local stopped, why = stop(current, "Switched emote")
         if not stopped then return false, why end
     end
-    local s, why = rig()
+    local s, why = playableRig()
     if not s then return fail(why) end
     s.id, s.name, s.loading = id, name or id, true
     current, lastError, detail = s, nil, "Loading "..s.name
